@@ -1,0 +1,4 @@
+#!/bin/sh
+# Runs the fast checks on what is about to be pushed. Turn it on once per clone:
+#     git config core.hooksPath .githooks
+exec uv run --quiet --project "$(dirname "$0")/.." python "$(dirname "$0")/../scripts/check.py" --hook push >&2

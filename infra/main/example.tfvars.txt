@@ -1,0 +1,27 @@
+# Copy the lines below to terraform.tfvars, which git ignores.
+# scripts/deploy.py adds owner_id for you.
+
+project_id      = "my-jarvis-123"
+region          = "europe-west1" # as in infra/bootstrap; can't be changed later
+billing_account = "XXXXXX-XXXXXX-XXXXXX"
+alert_email     = "you@example.com"
+folder_id       = "the last part of the Drive folder's address"
+
+owner_name = "Ada"
+time_zone  = "Europe/London"
+
+# Optional: "," if your sheets use decimals such as 7,5.
+# decimal_separator = ","
+
+# Optional: your own instructions. Copy instructions.example.md to instructions.md first.
+# instructions_file = "instructions.md"
+
+# Optional: lets the bot create sheets. Store a sign-in with scripts/authorize_drive.py first.
+# file_creation_enabled = true
+
+# scripts/deploy.py adds this line after pushing the image:
+# image = "europe-west1-docker.pkg.dev/my-jarvis-123/jarvis-bot/assistant@sha256:..."
+
+# Optional: limits that differ from the defaults in src/assistant/config.py. "stop" can be at
+# most 240. Limits set by hand on Cloud Run are removed by the next apply.
+# limits = { notice = 20, warn = 90 }

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Looks for keys in what is about to be committed. Turned on together with pre-push.
+exec uv run --quiet --project "$(dirname "$0")/.." python "$(dirname "$0")/../scripts/check.py" --hook commit >&2

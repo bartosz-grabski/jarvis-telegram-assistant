@@ -1,0 +1,611 @@
+import asyncio
+import json
+import logging
+from datetime import UTC, datetime, timedelta
+from itertools import count
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from google.api_core.exceptions import AlreadyExists, ServiceUnavailable
+from google.auth.exceptions import TransportError
+
+from assistant.app import create_app
+from assistant.config import Limits, Settings
+from assistant.creator import HeadersNotSaved, SignInNeeded
+from assistant.drive import DriveFile, Folder
+from assistant.models import CellChange, PendingFile, Prompt, Schedule
+from assistant.queue import Queue, decode
+from assistant.schedules import Schedules
+from assistant.sheets import Sheets
+from assistant.store import MemoryStore
+from assistant.telegram import Attachment, TelegramError
+from tests.fakes import ADA, PLANTS, WARSAW, FakeDrive, FakeTelegram, http_error, plant_sheets
+
+OWNER, STRANGER = 42, 666
+URL = "https://bot.example"
+INVOKER = "invoker@example.iam.gserviceaccount.com"
+NOW = datetime(2026, 12, 25, 9, 0, tzinfo=UTC)
+SETTINGS = Settings(
+    owner_id=OWNER,
+    folder_id="root",
+    project_id="project",
+    region="europe-central2",
+    queue="runs",
+    service_url=URL,
+    invoker_email=INVOKER,
+    telegram_token="token",
+    webhook_secret="hook-secret",
+    anthropic_api_key="key",
+    owner=ADA,
+)
+EXPIRED = "That button has expired"
+
+
+class Clock:
+    now = NOW
+
+    def __call__(self) -> datetime:
+        self.now += timedelta(milliseconds=1)  # So that later edits are later.
+        return self.now
+
+
+class FakeTasks:
+    """Cloud Tasks: refuses a name it has seen."""
+
+    def __init__(self) -> None:
+        self.tasks: dict = {}
+        self.error: Exception | None = None
+
+    async def create_task(self, *, parent, task, timeout) -> None:
+        if self.error:
+            raise self.error
+        if task.name in self.tasks:
+            raise AlreadyExists("task")
+        assert task.name.startswith(f"{parent}/tasks/")
+        self.tasks[task.name] = task
+
+    @property
+    def requests(self):
+        return [decode(t.http_request.body) for t in self.tasks.values()]
+
+
+class FakeRunner:
+    def __init__(self) -> None:
+        self.handled: list = []
+        self.error: Exception | None = None
+
+    async def handle(self, request) -> None:
+        if self.error:
+            raise self.error
+        self.handled.append(request)
+
+
+class FakeCreator:
+    def __init__(self) -> None:
+        self.created: list = []
+        self.error: Exception | None = None
+
+    async def create_sheet(self, name, headers) -> DriveFile:
+        self.created.append((name, headers))
+        if self.error:
+            raise self.error
+        return DriveFile("new-id", name, name, "sheet", "")
+
+
+def verify(token: str, audience: str) -> dict:
+    """Tokens here are JSON. The real check of the signature is Google's library."""
+    if token == "offline":
+        raise TransportError("no network")
+    claims = json.loads(token)
+    if claims["aud"] != audience:
+        raise ValueError("Wrong audience")
+    return claims
+
+
+def token(**changes) -> dict:
+    claims = {"aud": URL, "email": INVOKER, "email_verified": True} | changes
+    return {"Authorization": f"Bearer {json.dumps(claims)}"}
+
+
+class World:
+    def __init__(self, settings: Settings = SETTINGS) -> None:
+        self.clock = Clock()
+        self.telegram, self.tasks, self.runner = FakeTelegram(), FakeTasks(), FakeRunner()
+        self.creator, self.store, self.fake = FakeCreator(), MemoryStore(), plant_sheets()
+        drive = FakeDrive()
+        drive.add(PLANTS, "Plants", "root")
+        folder = Folder(drive, "root", 15)
+        self.sheets = Sheets(self.fake, folder, self.store, Limits(), self.clock)
+        self.schedules = Schedules(self.store, self.sheets, self.telegram, self.clock, zone=WARSAW)
+        self.updates = count(1)
+        app = create_app(
+            settings,
+            self.telegram,
+            Queue(self.tasks, settings),
+            self.runner,
+            self.store,
+            self.sheets,
+            verify,
+            schedules=self.schedules,
+            creator=self.creator,
+            clock=self.clock,
+        )
+        transport = httpx.ASGITransport(app, raise_app_exceptions=False)
+        self.http = httpx.AsyncClient(transport=transport, base_url=URL)
+
+    async def post(self, update: dict, secret: str = "hook-secret") -> int:
+        headers = {"X-Telegram-Bot-Api-Secret-Token": secret}
+        return (await self.http.post("/telegram", json=update, headers=headers)).status_code
+
+    def message(self, text: str = "watered it", user: int = OWNER, **changes) -> dict:
+        message = {
+            "message_id": 5,
+            "date": int(NOW.timestamp()),
+            "from": {"id": user},
+            "chat": {"id": user, "type": "private"},
+            "text": text,
+        } | changes
+        return {"update_id": next(self.updates), "message": message}
+
+    async def tap(self, data: str, user: int = OWNER) -> int:
+        chat = {"id": user, "type": "private"}
+        query = {
+            "id": "tap",
+            "from": {"id": user},
+            "data": data,
+            "message": {"message_id": 7, "date": 0, "chat": chat},
+        }
+        return await self.post({"update_id": next(self.updates), "callback_query": query})
+
+    async def pending_change(self) -> str:
+        """An edit of a formula cell that waits for approval."""
+        change = CellChange("E5", "2026-12-30", "2027-01-05")
+        return (await self.sheets.change("r1", PLANTS, "Sheet1", [change])).pending_id
+
+
+@pytest.fixture
+def world():
+    return World()
+
+
+# Who may call
+
+
+@pytest.mark.parametrize("secret", ["", "wrong", "zażółć".encode().decode("latin-1")])
+async def test_wrong_secret_is_rejected(world, secret):
+    assert await world.post(world.message(), secret.encode("latin-1")) == 403
+    assert (await world.http.post("/telegram", json=world.message())).status_code == 403
+    assert world.tasks.tasks == {} and world.telegram.sent == []
+
+
+async def test_stranger_is_ignored(world):
+    assert await world.post(world.message(user=STRANGER)) == 200
+    assert await world.post(world.message("/new", user=STRANGER)) == 200
+    assert world.tasks.tasks == {} and world.telegram.sent == []
+
+
+async def test_group_chat_is_ignored(world):
+    update = world.message(chat={"id": -1, "type": "group"})
+    assert await world.post(update) == 200
+    assert world.tasks.tasks == {} and world.telegram.sent == []
+
+
+async def test_run_and_tick_need_google_token(world, caplog):
+    body = b'{"run_id":"tg-1","text":"hi","sent_at":"2026-12-25T09:00:00Z","trigger":"chat"}'
+    refused = [
+        {},
+        {"Authorization": "Bearer "},
+        {"Authorization": "Bearer nonsense"},
+        {"Authorization": token()["Authorization"].replace("Bearer", "Basic")},
+        token(aud="https://other.example"),
+        token(email="someone@example.com"),
+        token(email_verified=False),
+    ]
+    for path in ("/run", "/tick"):
+        for headers in refused:
+            response = await world.http.post(path, content=body, headers=headers)
+            assert response.status_code == 403, headers
+    assert world.runner.handled == []
+
+    assert (await world.http.post("/run", content=body, headers=token())).status_code == 200
+    assert (await world.http.post("/tick", headers=token())).status_code == 200
+    assert [r.run_id for r in world.runner.handled] == ["tg-1"]
+
+
+async def test_no_token_is_accepted_without_an_address():
+    world = World(Settings(**{**vars(SETTINGS), "service_url": ""}))
+    assert (await world.http.post("/tick", headers=token(aud=""))).status_code == 403
+
+
+async def test_unreachable_google_keys_are_a_server_error(world):
+    """So that the alert for failing requests fires, and the task is tried again."""
+    headers = {"Authorization": "Bearer offline"}
+    assert (await world.http.post("/tick", headers=headers)).status_code == 503
+
+
+async def test_health(world):
+    assert (await world.http.get("/health")).status_code == 200
+    assert (await world.http.get("/openapi.json")).status_code == 404
+
+
+async def test_public_pages(world):
+    for path in ("/", "/privacy"):
+        response = await world.http.get(path)
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/html")
+        assert "Jarvis" in response.text and "one person" in response.text
+        assert "<script" not in response.text and "@" not in response.text
+        assert SETTINGS.owner.name not in response.text
+    home, privacy = [(await world.http.get(p)).text for p in ("/", "/privacy")]
+    assert 'href="/privacy"' in home
+    for words in (
+        "edit the files it created",
+        "Anthropic's Claude",
+        "Google Cloud",
+        "Telegram",
+        "Nothing is sold, or shared for advertising",
+        'href="https://myaccount.google.com/permissions"',
+    ):
+        assert words in privacy
+
+
+# Messages
+
+
+async def test_text_is_queued_once(world):
+    update = world.message("podlałem kalateę")
+    assert [await world.post(update), await world.post(update)] == [200, 200]
+    [task] = world.tasks.tasks.values()
+    assert task.name == "projects/project/locations/europe-central2/queues/runs/tasks/tg-1"
+    assert task.http_request.url == f"{URL}/run"
+    assert task.http_request.oidc_token.audience == URL
+    assert task.http_request.oidc_token.service_account_email == INVOKER
+    assert task.dispatch_deadline.seconds == 360
+    [request] = world.tasks.requests
+    assert (request.run_id, request.text, request.trigger) == ("tg-1", "podlałem kalateę", "chat")
+    assert request.sent_at == NOW
+    assert world.telegram.sent == []
+
+
+async def test_queue_failure_returns_500(world):
+    world.tasks.error = ServiceUnavailable("down")
+    update = world.message()
+    assert await world.post(update) == 500
+    world.tasks.error = None
+    assert await world.post(update) == 200
+    assert len(world.tasks.tasks) == 1
+
+
+async def test_voice_note_gets_a_reply_about_what_can_be_read(world):
+    voice = world.message(voice={"file_id": "x"})
+    del voice["message"]["text"]
+    edited = world.message("watered it again")
+    edited["edited_message"] = edited.pop("message")
+    for update in (voice, edited):
+        assert await world.post(update) == 200
+    assert len(world.telegram.texts) == 2
+    assert all("I can read text, photos and files" in t for t in world.telegram.texts)
+    assert world.tasks.tasks == {}
+
+
+async def test_pdf_is_queued_with_its_caption(world):
+    document = {"file_id": "f1", "file_name": "bill.pdf", "mime_type": "application/pdf"}
+    update = world.message(document=document, caption="how much?")
+    del update["message"]["text"]
+    assert await world.post(update) == 200
+    [request] = world.tasks.requests
+    sent = Attachment("f1", "bill.pdf", "application/pdf")
+    assert (request.text, request.attachment) == ("how much?", sent)
+
+
+async def test_photo_without_words_is_queued(world):
+    update = world.message(photo=[{"file_id": "x", "width": 9, "height": 9}])
+    del update["message"]["text"]
+    assert await world.post(update) == 200
+    [request] = world.tasks.requests
+    assert request.text == "(a photo or file without a message)"
+    assert request.attachment == Attachment("x", "", "image/jpeg")
+
+
+async def test_busy_reply(world):
+    await world.store.claim_run("tg-0", "chat", world.clock(), "watered the ficus")
+    await world.store.set_step("tg-0", "read_sheet")
+    assert await world.post(world.message()) == 200
+    assert len(world.tasks.tasks) == 1
+    [text] = world.telegram.texts
+    assert "10:00" in text and "read sheet" in text
+    assert '"watered the ficus"' in text
+    assert "in the queue" in text and "next" not in text  # Others may be waiting too.
+
+
+async def test_photos_sent_together_get_one_busy_reply(world):
+    await world.store.claim_run("tg-0", "chat", world.clock(), "watered the ficus")
+    photo = [{"file_id": "x", "width": 9, "height": 9}]
+    for album in ("a1", "a1", "a1", "a2"):
+        assert await world.post(world.message("", photo=photo, media_group_id=album)) == 200
+    assert len(world.tasks.tasks) == 4
+    assert len(world.telegram.texts) == 2
+
+
+async def test_busy_check_failure_does_not_lose_the_message(world, monkeypatch):
+    async def fail(*_):
+        raise ConnectionError
+
+    monkeypatch.setattr(world.store, "active_run", fail)
+    assert await world.post(world.message()) == 200
+    assert len(world.tasks.tasks) == 1
+
+
+@pytest.mark.parametrize("text", ["/new", "New chat", " new chat "])
+async def test_new_chat_ends_conversation(world, text):
+    before = await world.store.current_conversation("v1", NOW, 4)
+    assert await world.post(world.message(text)) == 200
+    assert (await world.store.current_conversation("v1", NOW, 4)).id != before.id
+    assert world.tasks.tasks == {} and world.telegram.texts == ["Started a new chat."]
+
+
+async def test_new_chat_drops_the_waiting_note(world):
+    await world.store.add_note("They tapped Done. The app said: something from a file")
+    await world.post(world.message("/new"))
+    assert await world.store.take_note() is None
+
+
+async def test_unreadable_run_is_refused(world):
+    response = await world.http.post("/run", content=b"{}", headers=token())
+    assert response.status_code == 400
+
+
+async def test_run_that_did_not_start_is_tried_again(world):
+    world.runner.error = ConnectionError()
+    body = b'{"run_id":"tg-1","text":"hi","sent_at":"2026-12-25T09:00:00Z","trigger":"chat"}'
+    assert (await world.http.post("/run", content=body, headers=token())).status_code == 500
+
+
+# Buttons
+
+
+async def test_approve_tapped_twice(world):
+    id = await world.pending_change()
+    statuses = await asyncio.gather(world.tap(f"approve:{id}"), world.tap(f"approve:{id}"))
+    assert statuses == [200, 200]
+    assert world.fake.writes == [("E5", "2027-01-05")]
+    assert len(world.telegram.answered) == 2 and world.telegram.cleared == [7, 7]
+    [text] = world.telegram.texts
+    assert text.startswith("Saved in Plants: ") and "->" not in text and "E5" not in text
+    assert any(a.startswith(EXPIRED) for a in world.telegram.answered)
+    # Claude may never have seen this change, so its note keeps the details.
+    note = await world.store.take_note()
+    assert "They tapped Approve" in note and "E5" in note and "->" in note
+
+
+async def test_approve_error_says_what_was_saved(world, monkeypatch):
+    id = await world.pending_change()
+    world.fake.error = http_error(503)
+    assert await world.tap(f"approve:{id}") == 200
+    [text] = world.telegram.texts
+    assert "No files were changed." in text and "ask me again" in text
+    # /tick must not report it a second time.
+    assert await world.store.unfinished_claims(world.clock(), 0) == []
+
+
+async def test_cancel(world):
+    id = await world.pending_change()
+    await world.tap(f"cancel:{id}")
+    await world.tap(f"approve:{id}")
+    assert world.fake.writes == []
+    assert world.telegram.texts == ["Cancelled. Nothing was changed."]
+
+
+async def test_buttons_from_stranger_do_nothing(world):
+    id = await world.pending_change()
+    assert await world.tap(f"approve:{id}", user=STRANGER) == 200
+    assert world.fake.writes == [] and world.telegram.answered == []
+
+
+async def test_telegram_failure_after_a_tap_is_not_an_error(world, caplog):
+    """Telegram would send the tap again, and the edit is already saved."""
+    id = await world.pending_change()
+    world.telegram.error = TelegramError("sendMessage", "status 400", 400)
+    assert await world.tap(f"approve:{id}") == 200
+    assert world.fake.writes == [("E5", "2027-01-05")]
+    assert [r for r in caplog.records if r.levelno == logging.ERROR]
+
+
+async def test_choice_becomes_a_message_once(world):
+    await world.store.save_prompt(Prompt("p", ["All", "Choose"], NOW + timedelta(hours=24)))
+    assert [await world.tap("choice:p:1"), await world.tap("choice:p:1")] == [200, 200]
+    [request] = world.tasks.requests
+    assert (request.text, request.trigger) == ("Choose", "choice")
+    assert world.telegram.answered[0] == "Choose"
+    assert world.telegram.answered[1].startswith(EXPIRED)
+
+
+async def test_choice_still_counts_after_a_queue_failure(world):
+    await world.store.save_prompt(Prompt("p", ["All", "Choose"], NOW + timedelta(hours=24)))
+    world.tasks.error = ServiceUnavailable("down")
+    assert await world.tap("choice:p:0") == 500
+    world.tasks.error = None
+    assert await world.tap("choice:p:0") == 200
+    assert [r.text for r in world.tasks.requests] == ["All"]
+
+
+def question(id: str, question: str, request: str) -> Prompt:
+    expires_at = NOW + timedelta(hours=24)
+    return Prompt(id, ["All", "Choose"], expires_at, question=question, request=request)
+
+
+async def test_choice_names_its_own_question(world):
+    """Also hours later, when the conversation with the question has ended."""
+    await world.store.save_prompt(question("p1", "Which did you water?", "watered the plants"))
+    await world.store.save_prompt(question("p2", "Which did you feed?", "fed the plants"))
+    world.clock.now = NOW + timedelta(hours=5)
+    await world.tap("choice:p1:0")
+    [request] = world.tasks.requests
+    assert request.text == (
+        'Answer to "Which did you water?" (about their message "watered the plants"): All'
+    )
+    assert world.telegram.answered == ["All"]
+
+
+async def test_choice_that_was_queued_but_not_marked_is_not_repeated(world, monkeypatch):
+    """The service died, or the store failed, between the two."""
+    await world.store.save_prompt(question("p", "Which?", "watered the plants"))
+
+    async def fail(*_):
+        raise ConnectionError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(world.store, "save_prompt", fail)
+        assert await world.tap("choice:p:0") == 200
+    assert await world.tap("choice:p:1") == 200
+    assert len(world.tasks.tasks) == 1
+    assert world.telegram.answered[1].startswith(EXPIRED)
+    assert (await world.store.get_prompt("p")).used
+    assert await world.store.unfinished_claims(world.clock(), 0) == []
+
+
+async def test_two_choices_at_once_give_one_answer(world):
+    await world.store.save_prompt(question("p", "Which?", "watered the plants"))
+    await asyncio.gather(world.tap("choice:p:0"), world.tap("choice:p:1"))
+    assert len(world.tasks.tasks) == 1
+    assert len([a for a in world.telegram.answered if a.startswith(EXPIRED)]) == 1
+
+
+async def test_old_button_does_nothing(world):
+    id = await world.pending_change()
+    await world.store.save_prompt(Prompt("p", ["All", "Choose"], NOW + timedelta(hours=24)))
+    request = PendingFile("f", "Books", ["title"], NOW + timedelta(hours=24))
+    await world.store.save_file_request(request)
+    world.clock.now = NOW + timedelta(hours=24, minutes=1)
+    old = [f"approve:{id}", f"cancel:{id}", "choice:p:0", "create:f", "change:f", "done:x"]
+    for data in [*old, "nonsense", "approve:"]:
+        assert await world.tap(data) == 200
+    assert len(world.telegram.answered) == 8
+    assert all(a.startswith(EXPIRED) for a in world.telegram.answered)
+    assert world.fake.writes == [] and world.tasks.tasks == {} and world.creator.created == []
+    assert world.telegram.sent == []
+
+
+async def file_request(world) -> None:
+    request = PendingFile("f", "Books", ["title", "author"], NOW + timedelta(hours=24))
+    await world.store.save_file_request(request)
+
+
+async def test_create_tapped_twice_makes_one_file(world):
+    await file_request(world)
+    await asyncio.gather(world.tap("create:f"), world.tap("create:f"))
+    assert world.creator.created == [("Books", ["title", "author"])]
+    [text] = world.telegram.texts
+    assert "Created Books" in text and "new-id" in text
+
+
+@pytest.mark.parametrize("error", [SignInNeeded(), http_error(403)])
+async def test_create_can_be_tapped_again_if_nothing_was_made(world, error):
+    await file_request(world)
+    world.creator.error = error
+    await world.tap("create:f")
+    assert "Nothing was created" in world.telegram.texts[-1]
+    assert world.telegram.cleared == []
+
+    world.creator.error = None
+    await world.tap("create:f")
+    assert "Created Books" in world.telegram.texts[-1]
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (HeadersNotSaved(DriveFile("id-1", "Books", "Books", "sheet", "")), "id-1"),
+        (TimeoutError(), "check the folder"),
+        (http_error(503), "check the folder"),
+    ],
+)
+async def test_create_is_not_repeated_if_the_file_may_exist(world, error, expected):
+    await file_request(world)
+    world.creator.error = error
+    await world.tap("create:f")
+    await world.tap("create:f")
+    assert len(world.creator.created) == 1
+    [text] = world.telegram.texts
+    assert expected in text
+
+
+@pytest.mark.parametrize("error", [None, SignInNeeded(), http_error(403), TimeoutError()])
+async def test_create_is_unfinished_only_while_it_runs(world, error, monkeypatch):
+    """If the service dies in between, /tick finds the claim and tells the user."""
+    await file_request(world)
+    during = []
+
+    async def create(name, headers) -> DriveFile:
+        during.extend(await world.store.unfinished_claims(world.clock(), 0))
+        if error:
+            raise error
+        return DriveFile("new-id", name, name, "sheet", "")
+
+    monkeypatch.setattr(world.creator, "create_sheet", create)
+    await world.tap("create:f")
+    assert [c.id for c in during] == ["f"]
+    assert await world.store.unfinished_claims(world.clock(), 0) == []
+
+
+async def test_create_is_reported_even_if_the_claim_stays_open(world, monkeypatch):
+    async def fail(*_):
+        raise ConnectionError
+
+    monkeypatch.setattr(world.store, "finish_claim", fail)
+    await file_request(world)
+    assert await world.tap("create:f") == 200
+    assert "Created Books" in world.telegram.texts[-1]
+
+
+async def test_change_asks_what_to_change(world):
+    await file_request(world)
+    await world.tap("change:f")
+    await world.tap("create:f")
+    assert world.creator.created == []
+    question = "What should I change in the new sheet Books (title, author)?"
+    assert world.telegram.texts == [question]
+    assert question in await world.store.take_note()
+
+
+async def test_stop_sets_flag(world):
+    await world.store.claim_run("tg-0", "chat", NOW)
+    await world.tap("stop:tg-0")
+    assert (await world.store.get_run("tg-0")).stop_requested
+    await world.store.finish_run("tg-0", "stopped")
+    await world.tap("stop:tg-0")
+    assert world.telegram.answered == ["Stopping.", "That request has already ended."]
+
+
+async def test_reminder_buttons(world):
+    for id in ("a", "b"):
+        await world.store.save_schedule(Schedule(id, "Call", "reminder", NOW, text="Call"))
+    await world.http.post("/tick", headers=token())
+    done, snooze = world.telegram.sent[0][1][0][1], world.telegram.sent[1][1][1][1]
+    await world.tap(done)
+    await world.tap(snooze)
+    assert world.telegram.texts[2:] == ["Done.", "I'll remind you on 2026-12-25 11:00."]
+    await world.tap(done)
+    assert world.telegram.answered[-1].startswith(EXPIRED)
+
+
+async def test_failed_snooze_keeps_the_buttons(world, monkeypatch):
+    await world.store.save_schedule(Schedule("a", "Call", "reminder", NOW, text="Call"))
+    await world.http.post("/tick", headers=token())
+
+    async def fail(*_):
+        raise ConnectionError
+
+    monkeypatch.setattr(world.store, "claim_notice", fail)
+    assert await world.tap(world.telegram.button("Snooze")) == 200
+    assert "try again" in world.telegram.texts[-1] and world.telegram.cleared == []
+
+
+# Queue
+
+
+async def test_queue_needs_an_address():
+    settings = Settings(**{**vars(SETTINGS), "service_url": ""})
+    with pytest.raises(RuntimeError, match="SERVICE_URL"):
+        await Queue(FakeTasks(), settings).add(SimpleNamespace(run_id="tg-1"))

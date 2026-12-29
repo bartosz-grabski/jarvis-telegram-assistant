@@ -1,0 +1,24 @@
+# Secrets
+credentials*.json
+.env*
+
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+
+# Terraform (.terraform.lock.hcl is committed on purpose)
+.terraform/
+*.tfstate*
+*.tfvars
+*.tfplan
+*_override.tf
+
+# The owner's own instructions
+/instructions.md
+
+.DS_Store
+
+# Reports of /review-change
+.reviews/

@@ -1,0 +1,6 @@
+# Copy the lines below to terraform.tfvars, which git ignores.
+
+project_id      = "my-jarvis-123" # unique across Google Cloud; can't be changed later
+billing_account = "XXXXXX-XXXXXX-XXXXXX"
+owner_email     = "you@example.com" # the Google account you sign in with
+region          = "europe-west1"    # can't be changed later

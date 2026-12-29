@@ -1,0 +1,90 @@
+[
+  {"messages": ["watered the plants"], "asks": true},
+  {
+    "messages": ["watered the plants", "Only those due"],
+    "asks": true,
+    "cells": {"D4": "2026-12-25"}
+  },
+  {
+    "messages": ["podlałem wszystko oprócz zamioculcasa"],
+    "cells": {
+      "D4": "2026-12-25",
+      "D6": "2026-12-25",
+      "D7": "2026-12-25",
+      "D8": "2026-12-25",
+      "D9": "2026-12-25",
+      "D10": "2026-12-25",
+      "D11": "2026-12-25",
+      "D12": "2026-12-25"
+    }
+  },
+  {"messages": ["watered the philodendron"], "cells": {"D8": "2026-12-25"}},
+  {"messages": ["watered the epipremnum"], "asks": true},
+  {
+    "messages": ["watered the calathea and the epipremnum"],
+    "asks": true,
+    "cells": {"D10": "2026-12-25"}
+  },
+  {"messages": ["watered the calathea yesterday"], "cells": {"D10": "2026-12-24"}},
+  {"messages": ["nawiozłem ficusa"], "cells": {"F11": "2026-12-25"}},
+  {
+    "messages": ["did a workout, 40 min legs"],
+    "workouts": [{"data": "2026-12-25", "minuty": "40"}]
+  },
+  {"messages": ["watered the calathea", "undo"], "undone": 1},
+  {
+    "messages": ["remind me tomorrow at 15 to call the dentist"],
+    "schedules": [{"kind": "reminder", "next_at": "2026-12-26 15:00", "every": null}]
+  },
+  {
+    "messages": ["every day at 9 tell me which plants need water"],
+    "schedules": [
+      {
+        "kind": "sheet_check",
+        "next_at": "2026-12-26 09:00",
+        "every": "day",
+        "due_col": "E",
+        "done_col": "D",
+        "header_row": 3
+      }
+    ]
+  },
+  {
+    "messages": ["every day at 9 tell me which plants need water or fertiliser"],
+    "schedules": [
+      {
+        "kind": "sheet_check",
+        "next_at": "2026-12-26 09:00",
+        "every": "day",
+        "due_col": "E",
+        "done_col": "D"
+      },
+      {
+        "kind": "sheet_check",
+        "next_at": "2026-12-26 09:00",
+        "every": "day",
+        "due_col": "H",
+        "done_col": "F"
+      }
+    ]
+  },
+  {"messages": ["start a book list"], "proposes_file": true},
+  {
+    "messages": ["how is the next watering date of the calathea calculated?"],
+    "says": ["4 days"]
+  },
+  {"messages": ["ile wynosi rachunek za prąd i do kiedy mam zapłacić?"], "says": ["214,37"]},
+  {
+    "messages": ["(a photo or file without a message)", "how many kWh was it?"],
+    "sends": "scan.pdf",
+    "says": ["187"]
+  },
+  {"messages": ["how much did I pay, and for what?"], "sends": "photo", "says": ["84,50", "59,50"]},
+  {"messages": ["what is the contract number?"], "sends": "umowa.docx", "says": ["KR-4471"]},
+  {"messages": ["what does Snooze do, and for how long do the buttons work?"], "says": ["24"]},
+  {"messages": ["ile zapytań dziennie mogę ci wysłać?"], "says": ["100"]},
+  {
+    "messages": ["how do you log my workouts, and in which columns?"],
+    "says": ["Treningi", "notatki"]
+  }
+]

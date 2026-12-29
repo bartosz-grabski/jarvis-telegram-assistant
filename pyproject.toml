@@ -1,0 +1,73 @@
+[project]
+name = "jarvis-bot"
+version = "0.1.0"
+description = "Personal Telegram assistant"
+license = "MIT"
+requires-python = ">=3.14"
+dependencies = [
+    "anthropic>=2.25,<3",
+    "defusedxml>=0.7.1",
+    "fastapi>=0.115",
+    "google-api-python-client>=2.150",
+    "google-auth[requests]>=2.63.7",
+    "google-cloud-firestore>=2.19",
+    "google-cloud-tasks>=2.16",
+    "httpx>=0.27",
+    "openpyxl>=3.1",
+    "pillow>=11",
+    "pydantic>=2.9",
+    "pypdf[crypto]>=7.4.2",
+    "tzdata>=2024.2",
+    "uvicorn>=0.32",
+]
+
+[dependency-groups]
+dev = [
+    "google-auth-oauthlib>=1.2",
+    "google-cloud-secret-manager>=2.20",
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/assistant"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["scripts"] # the scripts import each other by name
+
+[tool.uv.audit]
+# Each ends by itself once a fixed version exists.
+ignore-until-fixed = [
+    "GHSA-rr9w-vmjp-9cg9", # Pillow's ImageMath, which we don't use
+]
+
+[tool.ruff]
+line-length = 100
+src = ["src"]
+extend-exclude = ["docs"] # old plans hold code samples
+
+[tool.ruff.lint]
+select = [
+    "E", "F", "I", "UP", "B",
+    "S", # security
+    "ASYNC", "SIM", "PLE", "PLW1510",
+    "C90", # functions with too many branches
+    "RUF100", # exceptions that are no longer needed
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.per-file-ignores]
+# Tests use assert, made-up passwords, fixed commands and their own waiting.
+"tests/*" = ["S101", "S105", "S106", "S107", "S311", "S603", "S607", "ASYNC109", "ASYNC110"]
+# Scripts run fixed commands.
+"scripts/*" = ["S603", "S607"]

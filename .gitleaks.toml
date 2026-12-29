@@ -1,0 +1,29 @@
+# What the secrets check looks for, besides the standard rules.
+# tests/test_check.py proves that each kind of key we use is found.
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "telegram-token"
+description = "Telegram bot token"
+regex = '''(?:\b|bot)\d{8,10}:AA[\w-]{33}(?:[^\w-]|$)'''
+
+[[rules]]
+id = "google-client-secret"
+description = "Secret of a Google sign-in client"
+regex = '''GOCSPX-[\w-]{28}'''
+
+[[rules]]
+id = "google-refresh-token"
+description = "Stored Google sign-in"
+regex = '''\b1//0[\w-]{40,}'''
+
+[[rules]]
+id = "google-billing-account"
+description = "Google billing account ID, which is private"
+regex = '''\b[0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6}\b'''
+
+[[allowlists]]
+description = "tests/test_app.py: the scan takes this setting's name, after a made-up secret, for a key"
+regexes = ['''^anthropic_api_key=$''']
