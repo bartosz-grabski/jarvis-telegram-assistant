@@ -202,6 +202,7 @@ A change to a feature or setting also updates [Features](docs/features.md) and [
 | `push_secrets.py`, `set_image.py`, `set_webhook.py` | The single steps of `deploy.py` |
 | `ask_live.py` | Asks the deployed bot one question, and checks that no sheet changed |
 | `authorize_drive.py`, `drive_access_test.py` | Set up and test creating sheets |
+| `calendar_access_test.py` | Checks what the bot can do with a shared Google Calendar, on an empty one made for the test. Jarvis can't use calendars yet |
 
 ## Licence
 
