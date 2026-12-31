@@ -5,7 +5,7 @@ same zone.
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -14,6 +14,7 @@ from assistant.models import EventLink
 
 LOOK_EVERY = timedelta(minutes=5)
 PAUSED_LOOK = timedelta(hours=1)
+WAIT_FOR_ORIGINAL = timedelta(minutes=1)
 UNCHECKED = "I couldn't check whether the time is still right."
 NOT_IN_TIME = "already started, and I didn't remind you in time."
 ONLY = "event"  # the key in `announced` if the link is for one event
@@ -25,12 +26,14 @@ class Step:
 
     If `sent` isn't empty, the first text is a reminder, and `sent` holds the IDs of its events,
     the soonest first. All other texts only say what happened, so they need no Done or Snooze.
+    `said` holds the keys in `announced` of those that the texts are about, if the link stays.
     """
 
     texts: list[str]
     link: EventLink | None
     next_look: datetime | None  # always later than now
     sent: tuple[str, ...] = ()
+    said: frozenset[str] = field(default=frozenset(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -206,7 +209,8 @@ def after_look(
     shown = min(waiting, key=lambda f: f.remind) if waiting else live[-1]
     link = replace(_showing(link, shown), announced=announced, paused=False, looked_at=now)
     next_look = min([now + LOOK_EVERY, *(f.remind for f in waiting)])
-    return Step(texts, link, next_look, tuple(f.event.id for f in due))
+    keys = frozenset(f.key for f in [*due, *missed])
+    return Step(texts, link, next_look, tuple(f.event.id for f in due), keys)
 
 
 def without_look(link: EventLink, now: datetime, zone: ZoneInfo, closed: bool) -> Step:
@@ -225,11 +229,11 @@ def without_look(link: EventLink, now: datetime, zone: ZoneInfo, closed: bool) -
     if waits and now < link.remind_at:
         return Step([], link, min(next_look, link.remind_at))
 
-    texts, sent = [], ()
+    texts, sent, said = [], (), frozenset()
     name = _known_name(link, now, zone)
     if waits and now < _known_close(link, zone):
         texts = [f"{_reminder(name, link.place)}\n{UNCHECKED}"]
-        sent = (link.event_id,)
+        sent, said = (link.event_id,), frozenset({_known_key(link)})
         link = replace(link, announced=link.announced | {_known_key(link): link.starts_at})
     if closed:
         paused = "is paused until I can open it again."
@@ -238,19 +242,13 @@ def without_look(link: EventLink, now: datetime, zone: ZoneInfo, closed: bool) -
         else:
             texts = [f"I can no longer open the calendar of {name}. Its reminder {paused}"]
         link, next_look = replace(link, paused=True), now + PAUSED_LOOK
-    return Step(texts, link, next_look, sent)
+    return Step(texts, link, next_look, sent, said)
 
 
-def series_over(link: EventLink) -> str:
-    """For `every`, if `after_look` ends it without a text. A split made elsewhere isn't seen."""
-    return (
-        f"{link.title or 'An event'} has no more events in this series, so I removed its "
-        "reminder. If it goes on as a new series, ask me for a new one."
-    )
-
-
-# Snoozed copies. Each is a link to one event, is sent once, and is only looked at when it is due.
-# As long as the reminder it was made from exists, that one says so if the event moves.
+# Snoozed copies. Each is a link to one event, is sent once, and is first looked at when it is due.
+# If the event moved or is gone, the reminder it was made from says so, if that still exists. The
+# copy never ends without a text: it waits, and is removed when the original has said it. Which of
+# them is handled first then makes no difference.
 
 
 def one_of(
@@ -259,25 +257,15 @@ def one_of(
     """A link to the one event that a reminder was just sent for.
 
     Without the event, because it couldn't be read, `link` is from `without_look` and shows it.
+    The series and the splits stay as they are in `link`, also a split that isn't made yet. So of
+    a link for every occurrence, `original_start` is the key.
     """
     link = replace(link, announced={}, paused=False)
     if event is None:
-        if link.every:
-            # A key is a time by the clock of `series_zone`, and is read as one.
-            link = replace(link, every=False, original_start=link.original_start.partition(" ")[0])
-        return link
+        return replace(link, every=False)
     if link.every:
-        [part] = [each for each in series if each.id == event.series_id]
-        link = replace(
-            link,
-            every=False,
-            event_id=event.id,
-            original_start=event.original_start,
-            series_id=part.id,
-            series_start=part.start.isoformat(),
-            series_zone=part.zone,
-            split_off={},
-        )
+        key = _key(link, event, zone, series)
+        link = replace(link, every=False, event_id=event.id, original_start=key)
     return _showing(link, _find(link, [event], zone, ())[0])
 
 
@@ -297,13 +285,15 @@ def snooze(
     """
     now = now.astimezone(UTC)
     left = False
+    if events is None and original:
+        # It may have been sent for a new time since the tapped message.
+        told = original.announced.get(_key_in(original, link))
+        link = replace(link, starts_at=told or link.starts_at)
     if events is not None:
         found = _find(link, events, zone, ())
         if not found:
             return _not_there(link, now, zone)
-        # Unless that was said for the new time already, in a later message than the tapped one.
-        left = _is_left_to(original, link, found[0])
-        left = left and found[0].start not in original.announced.values()
+        left = _is_left_to(original, link.starts_at, found[0])
         link = _showing(link, found[0])
     # An all-day event has started at midnight, but is still worth a reminder during its day.
     over = _closes(link.starts_at, link.all_day, now - LOOK_EVERY, zone)
@@ -323,34 +313,88 @@ def after_snooze(
     now: datetime,
     zone: ZoneInfo,
     original: EventLink | None,
+    ending: bool = True,
 ) -> Step:
-    """What to send for a snoozed copy that was due at `due`. It is always removed.
+    """What to do with a snoozed copy that was due at `due`.
 
+    It is sent, or waits for the original, which `is_settled` then tells apart. `ending` is only
+    for an event that is gone: whether the next look will end the original, which then says so.
     The other arguments are as for `snooze`.
     """
     now = now.astimezone(UTC)
-    moved = False
-    if events is not None:
-        found = _find(link, events, zone, ())
-        if not found:
-            # A reminder for one event says this itself, but one for every occurrence goes on.
-            told = original and not original.every
-            return Step([] if told else [_not_there(link, now, zone)], None, None)
-        moved = _is_left_to(original, link, found[0])
+    told = link.announced.get(ONLY)  # the start that the owner knows, if the copy waited before
+    waits, next_look = False, now + LOOK_EVERY
+    found = None if events is None else _find(link, events, zone, ())
+    if found is None:
+        # What it knows was wrong already at the last look.
+        waits = original is not None and told is not None
+    elif not found:
+        waits, next_look = original is not None and ending, now + WAIT_FOR_ORIGINAL
+    else:
+        closed = _closes(found[0].start, found[0].event.all_day, found[0].start, zone)
+        # Long after that, the original isn't going to say it any more.
+        waits = _is_left_to(original, told or link.starts_at, found[0])
+        waits = waits and now < closed + 2 * PAUSED_LOOK
+    if waits:
+        link = replace(link, announced={ONLY: told or link.starts_at})
+        return Step([], _showing(link, found[0]) if found else link, next_look)
+
+    if found is not None and not found:
+        known = replace(link, starts_at=told or link.starts_at)
+        return Step([_not_there(known, now, zone)], None, None)
+    if found:
         link = _showing(link, found[0])
     name = _known_name(link, now, zone)
-    if moved:
-        return Step([], None, None)
-    if _closes(link.starts_at, link.all_day, due.astimezone(UTC), zone) <= now:
+    since = now - LOOK_EVERY if told else due.astimezone(UTC)
+    if _closes(link.starts_at, link.all_day, since, zone) <= now:
         return Step([f"{name} has {NOT_IN_TIME}"], None, None)
     unchecked = f"\n{UNCHECKED}" if events is None else ""
     text = f"{_reminder(name, link.place)}{unchecked}"
-    return Step([text], None, None, (link.event_id if events is None else found[0].event.id,))
+    return Step([text], None, None, (found[0].event.id if found else link.event_id,))
 
 
-def _is_left_to(original: EventLink | None, link: EventLink, found: _Found) -> bool:
-    """Whether it has moved, and the original reminder says so."""
-    return original is not None and found.start != link.starts_at
+def is_settled(
+    link: EventLink,
+    step: Step,
+    copy: EventLink,
+    events: Sequence[Event] | None,
+    zone: ZoneInfo,
+    series: Sequence[Event] = (),
+) -> bool:
+    """Whether a snoozed copy has nothing left to say after this step of its original.
+
+    `link` is the original's from before the step. The rest is as it was given to `after_look`,
+    and `events` are None after `without_look`.
+    """
+    key = _key_in(link, copy)
+    if step.link:
+        return key in step.said
+    gone = events is not None and key not in {f.key for f in _find(link, events, zone, series)}
+    return gone or bool(step.texts)
+
+
+def said_at_the_end(link: EventLink, now: datetime, zone: ZoneInfo) -> str:
+    """For a link that `after_look` ends without a text, if there is something to say.
+
+    That is for `every`, and for an event that is gone while a snoozed copy of it waits.
+    """
+    if not link.every:
+        return _gone(link, now, zone)
+    return (
+        f"{link.title or 'An event'} has no more events in this series, so I removed its "
+        "reminder. If it goes on as a new series, ask me for a new one."
+    )
+
+
+def _key_in(original: EventLink, copy: EventLink) -> str:
+    return copy.original_start if original.every else ONLY
+
+
+def _is_left_to(original: EventLink | None, told: datetime | None, found: _Found) -> bool:
+    """Whether it has moved since the owner was told, and the original will still say so."""
+    if original is None or found.start == told:
+        return False
+    return found.start not in original.announced.values()
 
 
 # Occurrences
@@ -404,14 +448,13 @@ def _planned(link: EventLink, event: Event, zone: ZoneInfo, series: Sequence[Eve
 
 def _planned_one(link: EventLink, zone: ZoneInfo) -> str:
     """The same for the event of a link for one."""
-    planned = datetime.fromisoformat(link.original_start)
+    # In a link from `one_of` it can be a key, which may name other series.
+    start, _, others = link.original_start.partition(" ")
+    planned = datetime.fromisoformat(start)
     own = _own(link.series_zone, zone)
-    base = _base(link, link.series_id, zone)
-    if base is None:
-        return _wall(planned, own).isoformat()
-    return (
-        base + _after_first(datetime.fromisoformat(link.series_start), planned, own)
-    ).isoformat()
+    if base := _base(link, link.series_id, zone):
+        planned = base + _after_first(datetime.fromisoformat(link.series_start), planned, own)
+    return f"{_wall(planned, own).isoformat()} {others}".rstrip()
 
 
 def _base(link: EventLink, id: str, zone: ZoneInfo) -> datetime | None:

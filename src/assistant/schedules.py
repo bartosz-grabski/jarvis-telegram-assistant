@@ -29,8 +29,9 @@ from assistant.event_reminders import (
     Step,
     after_look,
     after_snooze,
+    is_settled,
     one_of,
-    series_over,
+    said_at_the_end,
     snooze,
     without_look,
 )
@@ -61,6 +62,7 @@ STUCK_AFTER_LIMIT = 60  # seconds
 LATE = timedelta(minutes=5)
 RETRY_GOOGLE_FOR = timedelta(hours=1)
 SNOOZE = timedelta(hours=1)
+SNOOZE_TRIES = 3
 DROP_REPLY_AFTER = timedelta(hours=24)
 LOOKS_AT_ONCE = 5
 # For all looks at events in a tick. Those not done by then count as failed, because Google Cloud
@@ -244,8 +246,7 @@ class Schedules:
         self, schedule: Schedule, rows: list[NoticeRow], now: datetime
     ) -> list[list[Button]]:
         expires_at = now + timedelta(hours=self._limits.approval_hours)
-        rows = [*rows, _copy_for_snooze(schedule)]
-        notice = Notice(uuid4().hex, schedule.id, rows, expires_at)
+        notice = Notice(uuid4().hex, schedule.id, with_schedule(rows, schedule), expires_at)
         # Saved first, because a button can be tapped as soon as it arrives.
         await self._store.save_notice(notice)
         later = ("Tomorrow", "tomorrow") if schedule.check else ("Snooze", "snooze")
@@ -320,38 +321,64 @@ class Schedules:
     async def _run_event(
         self, schedule: Schedule, link: EventLink, now: datetime, looks: _Looks
     ) -> None:
-        linked, closed = None, False
+        linked, closed, ending = None, False, True
         try:
             async with asyncio.timeout_at(looks.started + LOOKS_SECONDS), looks.free:
                 linked = await self._look(link, now)
+                if link.snooze_of and not any(not e.cancelled for e in linked.events):
+                    ending = await self._is_ending(link.snooze_of, now)
         except Exception as error:
             closed = isinstance(error, CalendarClosed)
             self._log_unread(f"Schedule {schedule.id}", error)
-        step = await self._next_step(schedule, link, linked, closed, now)
-        cancelled = step.link is None and bool(step.texts)
-        if step.link is None and not step.texts and link.every:
-            step = replace(step, texts=[series_over(link)])
+        step = await self._next_step(schedule, link, linked, closed, ending, now)
+        settled = await self._settled(schedule, link, step, linked)
+        if step.link is None and not step.texts and (link.every or settled):
+            step = replace(step, texts=[said_at_the_end(link, now, self._zone)])
 
         if step.texts:
-            # It may have been cancelled, changed or split during the look.
-            current = await self._find(schedule.id)
-            if not current or (current.next_at, current.event) != (schedule.next_at, link):
-                return
             try:
-                await self._tell_step(schedule, step, linked, now)
+                if not await self._tell_step(schedule, step, linked, now):
+                    return
             except TelegramError as error:
                 self._log_undelivered(schedule, now, error)
                 await self._store.move_schedule(schedule.id, schedule.next_at, schedule.next_at)
                 return
+        # Before the original is saved. A copy that sees what it announced, or that it is gone,
+        # then can't say the same.
+        for id in settled:
+            await self._store.delete_schedule(id)
         # Does nothing if someone changed it in the meantime. The next tick then sees that.
-        saved = await self._store.move_schedule(
+        await self._store.move_schedule(
             schedule.id, schedule.next_at, step.next_look, event=step.link, read=link
         )
-        if saved and cancelled:
-            # The owner knows now, so its snoozed copies needn't say it again.
-            for copy in await self._store.schedules():
-                if copy.event and copy.event.snooze_of == schedule.id:
-                    await self._store.delete_schedule(copy.id)
+
+    async def _is_ending(self, id: str, now: datetime) -> bool:
+        """Whether the next look ends this reminder. True too if that can't be told now."""
+        original = await self._find(id)
+        if original is None or original.event is None:
+            return True
+        try:
+            whole = await self._look(original.event, now)
+        except Exception as error:
+            self._log_unread(f"Schedule {id}", error)
+            return True
+        step = after_look(original.event, whole.events, now, self._zone, whole.series)
+        return step.link is None
+
+    async def _settled(
+        self, schedule: Schedule, link: EventLink, step: Step, linked: Linked | None
+    ) -> list[str]:
+        """The IDs of its snoozed copies that have nothing left to say after this step."""
+        if link.snooze_of or (step.link and not step.texts):
+            return []
+        events, series = (linked.events, linked.series) if linked else (None, [])
+        return [
+            copy.id
+            for copy in await self._store.schedules()
+            if copy.event
+            and copy.event.snooze_of == schedule.id
+            and is_settled(link, step, copy.event, events, self._zone, series)
+        ]
 
     async def _look(self, link: EventLink, now: datetime) -> Linked:
         if self._calendars is None:
@@ -372,21 +399,25 @@ class Schedules:
         link: EventLink,
         linked: Linked | None,
         closed: bool,
+        ending: bool,
         now: datetime,
     ) -> Step:
         if link.snooze_of:
             original = await self._find(link.snooze_of)
             events = linked.events if linked else None
             known = original.event if original else None
-            return after_snooze(link, events, schedule.next_at, now, self._zone, known)
+            return after_snooze(link, events, schedule.next_at, now, self._zone, known, ending)
         if linked is None:
             return without_look(link, now, self._zone, closed)
         return after_look(link, linked.events, now, self._zone, linked.series)
 
     async def _tell_step(
         self, schedule: Schedule, step: Step, linked: Linked | None, now: datetime
-    ) -> None:
-        """Raises only if nothing was sent, so that nothing is sent twice."""
+    ) -> bool:
+        """False if the reminder was cancelled, changed or split since the tick read it.
+
+        Raises only if nothing was sent, so that nothing is sent twice.
+        """
         buttons = None
         if step.sent:
             events, series = (linked.events, linked.series) if linked else ([], [])
@@ -394,6 +425,10 @@ class Schedules:
             one = one_of(step.link or schedule.event, event, self._zone, series)
             one = replace(one, snooze_of=schedule.event.snooze_of or schedule.id)
             buttons = await self._buttons(replace(schedule, event=one), [], now)
+        # After the buttons were saved. A split then sees either them or that this one is held off.
+        current = await self._find(schedule.id)
+        if not current or (current.next_at, current.event) != (schedule.next_at, schedule.event):
+            return False
         first, *others = step.texts
         await self._announce(schedule, now, first, buttons)
         for text in others:
@@ -402,13 +437,22 @@ class Schedules:
             except TelegramError as error:
                 logger.warning("Schedule %s was partly delivered: %s", schedule.id, error)
                 await self._store.save_reply(Reply(f"event:{uuid4().hex}", text, now, now))
+        return True
 
-    async def _snooze_event(
-        self, notice: Notice, schedule: Schedule, link: EventLink, now: datetime
-    ) -> str:
-        """`schedule` holds the link to the one event that the message was about."""
-        if notice.used or notice.expires_at <= now:
-            return HANDLED
+    async def _snooze_event(self, notice: Notice, now: datetime) -> str:
+        for _ in range(SNOOZE_TRIES):
+            if notice.used or notice.expires_at <= now:
+                return HANDLED
+            if said := await self._try_snooze(notice, now):
+                return said
+            # It was tapped twice, or a split of the series changed its link in the meantime.
+            notice = await self._store.get_notice(notice.id) or replace(notice, used=True)
+        raise NotSaved("I couldn't save that. Tap the button to try again.")
+
+    async def _try_snooze(self, notice: Notice, now: datetime) -> str:
+        """Empty if the notice is no longer as it was read, and nothing was saved."""
+        schedule = sent_schedule(notice)
+        link: EventLink = schedule.event  # to the one event that the message was about
         events = None
         try:
             events = (await self._look(link, now)).events
@@ -422,16 +466,16 @@ class Schedules:
                 "I couldn't read the event in Google Calendar. Tap the button to try again."
             )
         if isinstance(found, str):
-            claimed = await self._store.claim_notice(notice.id, now)
+            claimed = await self._store.claim_notice(notice.id, now, read=notice.rows)
             if claimed:
                 await self._finish(claimed)
-            return found if claimed else HANDLED
+            return found if claimed else ""
         link, until = found
         copy = replace(
             schedule, id=f"snooze-{notice.id}", next_at=until, lease_until=None, event=link
         )
-        claimed = await self._store.claim_notice(notice.id, now, copy)
-        return self._later(until) if claimed else HANDLED
+        claimed = await self._store.claim_notice(notice.id, now, copy, read=notice.rows)
+        return self._later(until) if claimed else ""
 
     # Cut off work and undelivered replies
 
@@ -618,9 +662,9 @@ class Schedules:
             notice = await self._store.get_notice(id)
             if notice is None:
                 return await self._postpone(id, until, now)
-            sent = _schedule_json.validate_json(notice.rows[-1].done_value)
+            sent = sent_schedule(notice)
             if sent.event:
-                return await self._snooze_event(notice, sent, sent.event, now)
+                return await self._snooze_event(notice, now)
             until = until or self._snooze_until(sent, now)
             original = await self._find(notice.schedule_id)
             # A run that isn't in the future is the one just sent, about to be moved or deleted.
@@ -657,10 +701,18 @@ class Schedules:
         return f"I'll remind you on {self._show(at)}."
 
 
-def _copy_for_snooze(schedule: Schedule) -> NoticeRow:
-    """A last row without a file, holding the schedule: a one-off is deleted once sent."""
+def with_schedule(rows: list[NoticeRow], schedule: Schedule) -> list[NoticeRow]:
+    """With a last row without a file, holding the schedule: a one-off is deleted once sent."""
     copy = _schedule_json.dump_json(schedule).decode()
-    return NoticeRow(file_id="", tab="", name="", name_cell="", done_cell="", done_value=copy)
+    return [
+        *rows,
+        NoticeRow(file_id="", tab="", name="", name_cell="", done_cell="", done_value=copy),
+    ]
+
+
+def sent_schedule(notice: Notice) -> Schedule:
+    """The schedule that `with_schedule` put into the notice's rows."""
+    return _schedule_json.validate_json(notice.rows[-1].done_value)
 
 
 def _column(cell: str) -> str:

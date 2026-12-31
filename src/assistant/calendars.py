@@ -62,6 +62,8 @@ DEFAULT_LIMITS = Limits()
 LOOK_LIMIT = 1000
 LOOK_BACK = 366
 LOOK_AHEAD = 8  # doubled until an event is found
+LOOK_UP_SINGLY = 3  # the most occurrences that are looked up one by one if a list can tell too
+LOOK_UPS_AT_ONCE = 10
 LOOK_FAR_AHEAD = 3700  # 29 February can be 8 years away
 NOT_SET_UP = 'The calendar isn\'t set up yet. See "Google Calendar" in docs/features.md.'
 SERVICE_OFF = "The Google Calendar service isn't switched on in the bot's project."
@@ -249,10 +251,37 @@ class Calendars:
         if link.every:
             for part in series.values():
                 events += await self._coming(link, part, now)
+        missing: dict[str, list[datetime | date]] = {}
         for series_id, planned in expected_at(link, list(series.values()), self._zone):
             if not any(e.series_id == series_id and _was_planned(e, planned) for e in events):
-                events += await self._planned_for(series[series_id], planned)
+                missing.setdefault(series_id, []).append(planned)
+        for series_id, planned in missing.items():
+            events += await self._all_planned_for(series[series_id], planned)
         return Linked(events, list(series.values()))
+
+    async def _all_planned_for(
+        self, series: Event, planned: Sequence[datetime | date]
+    ) -> list[Event]:
+        """Those with these original starts, wherever they are now. The others are gone.
+
+        With a long lead there can be 60 of them, and a look has only seconds.
+        """
+        if len(planned) > LOOK_UP_SINGLY and series.rule and has_end(series.rule):
+            whole, cut_off = await self.occurrences(series, None, limit=LOOK_LIMIT)
+            if not cut_off:
+                return [e for e in whole if any(_was_planned(e, each) for each in planned)]
+        free = asyncio.Semaphore(LOOK_UPS_AT_ONCE)
+
+        async def look_up(each: datetime | date) -> list[Event]:
+            async with free:
+                return await self._planned_for(series, each)
+
+        try:
+            async with asyncio.TaskGroup() as group:
+                found = [group.create_task(look_up(each)) for each in planned]
+        except ExceptionGroup as errors:
+            raise errors.exceptions[0] from None  # which tells if the calendar is closed
+        return [event for task in found for event in task.result()]
 
     async def _coming(self, link: EventLink, series: Event, now: datetime) -> list[Event]:
         """Those since the last look, up to at least the first whose reminder is still to come."""

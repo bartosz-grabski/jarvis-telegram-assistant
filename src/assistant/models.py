@@ -183,6 +183,9 @@ class EventLink:
     were when the link was made, to compare a series that moved with them. With `every`, `event_id`,
     `original_start` (then a key of `announced`) and the fields from `title` to `remind_at` are
     about the next occurrence that wasn't announced yet, or the last one if all were.
+
+    A snoozed copy of one with `every` is for one event, but has a key as `original_start`. Its
+    `announced` is empty until it waits for its original to say that the event moved or is gone.
     """
 
     calendar_id: str

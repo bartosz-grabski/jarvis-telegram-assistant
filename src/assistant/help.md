@@ -13,7 +13,7 @@
 ## Reminders
 - Reminder: a fixed text at a set time, once or repeating.
 - Sheet check: looks at a column of due dates at a set time, and writes only if a row is due or a date can't be read. If Google is down, it tries for up to an hour, then says so and tries again the next day.
-- Event reminder: comes some minutes before an event in the calendar, or up to 60 days before at a set time, for one event or every one of a series. It moves with the event, also after it was sent. If the event is gone or the series ends, also by a split made in Google Calendar, it says so and stops. If Google can't be reached, it comes at the last known time and says so. If Jarvis loses access to the calendar, it then pauses until that returns.
+- Event reminder: comes minutes to 4 weeks before an event in the calendar, or up to 60 days before at a set time, for one event or every one of a series. It moves with the event, also after it was sent. If the event is gone or the series ends, also by a split made in Google Calendar, it says so and stops. If Google can't be reached, it comes at the last known time and says so. If Jarvis loses access to the calendar, it then pauses until that returns.
 - Times are $time_zone time. The app looks every minute, without Claude, so these work even after the daily limit. Except for events, a message over 5 minutes late says so.
 
 ## Buttons

@@ -451,6 +451,35 @@ async def test_notice_claimed_once(store):
     assert await store.claim_notice("n1", NOW) is None
 
 
+def notice_row(text: str) -> NoticeRow:
+    return NoticeRow("", "", "", "", "", text)
+
+
+async def test_open_notices_are_neither_used_nor_expired(store):
+    for id in ("n1", "n2"):
+        await store.save_notice(Notice(id, "s1", [notice_row("a")], LATER))
+    await store.save_notice(Notice("old", "s1", [], NOW))
+    await store.claim_notice("n2", NOW)
+    assert await store.open_notices(NOW) == [Notice("n1", "s1", [notice_row("a")], LATER)]
+
+
+async def test_the_rows_of_a_notice_are_replaced_only_as_they_were_read(store):
+    await store.save_notice(Notice("n1", "s1", [notice_row("a")], LATER))
+    read = await store.get_notice("n1")
+    assert await store.replace_rows(read, [notice_row("b")])
+    assert (await store.get_notice("n1")).rows == [notice_row("b")]
+    assert not await store.replace_rows(read, [notice_row("c")])
+    # A tap that read the old rows doesn't use them.
+    copy = schedule("snooze-n1", LATER)
+    assert await store.claim_notice("n1", NOW, copy, read=read.rows) is None
+    assert await store.schedules() == []
+    now = await store.get_notice("n1")
+    assert await store.claim_notice("n1", NOW, copy, read=now.rows)
+    assert not await store.replace_rows(now, [notice_row("c")])
+    assert not await store.replace_rows(Notice("gone", "s1", [], LATER), [])
+    assert (await store.get_notice("n1")).rows == [notice_row("b")]
+
+
 async def test_notice_expires(store):
     await store.save_notice(Notice("n1", "s1", [], NOW))
     assert await store.claim_notice("n1", NOW) is None

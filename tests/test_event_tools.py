@@ -12,6 +12,7 @@ import pytest
 
 from assistant.calendars import Calendars
 from assistant.config import Limits
+from assistant.event_tools import CreateEventReminder, describe_reminder
 from assistant.events import Event, from_google, version, why_read_only
 from assistant.models import Schedule
 from assistant.store import MemoryStore
@@ -930,6 +931,38 @@ async def test_a_reminder_days_before(call, google, store):
 async def test_a_reminder_that_makes_no_sense_saves_nothing(call, google, store, fields, why):
     add(google, "e")
     assert why in await not_reminded(call, store, **fields)
+
+
+@pytest.mark.parametrize(
+    ("fields", "why"),
+    [
+        ({"minutes_before": 40321}, "at most 4 weeks before in minutes, which is 40320"),
+        ({"minutes_before": 40321}, "days_before and at go up to 60 days before"),
+        ({"days_before": 61, "at": "18:00"}, "at most 60 days before"),
+    ],
+)
+async def test_a_lead_that_is_too_long_is_refused_in_plain_words(call, google, store, fields, why):
+    add(google, "e")
+    said = await not_reminded(call, store, **fields)
+    assert why in said and "Nothing was saved" in said and "less than" not in said
+
+
+def test_claude_is_told_the_longest_leads():
+    fields = CreateEventReminder.model_json_schema()["properties"]
+    limits = [
+        [each for each in fields[name]["anyOf"] if each["type"] == "integer"][0]
+        for name in ("minutes_before", "days_before")
+    ]
+    assert [(each["minimum"], each["maximum"]) for each in limits] == [(0, 40320), (0, 60)]
+
+
+async def test_a_snoozed_one_that_waits_is_listed_with_its_new_time(call, google, store):
+    add(google, "e")
+    await remind(call, minutes_before=30)
+    [saved] = await store.schedules()
+    waiting = replace(saved.event, snooze_of=saved.id, announced={"event": saved.next_at})
+    copy = replace(saved, id="snooze-n", event=waiting)
+    assert describe_reminder(copy, WARSAW)["remind_at"] == f"{DAY} 13:30"
 
 
 async def test_an_all_day_event_needs_a_time_of_day(call, google, store):

@@ -5,7 +5,7 @@ Claude knows a calendar by its place in the settings, because its ID is often an
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import MAXYEAR, MINYEAR, date, datetime, time
@@ -105,6 +105,8 @@ NEEDS_AN_EVENT = (
     "event's own id with list_events."
 )
 CHANGE_TRIES = 3
+MOST_MINUTES = 4 * 7 * 24 * 60
+MOST_DAYS = 60
 LABELS = {"summary": "Title", "location": "Place", "description": "Description"}
 RECORD_SECONDS = 5  # A slow store must not hold up a run that is being stopped.
 
@@ -185,14 +187,32 @@ class DeleteEvent(ReadEvent):
     )
 
 
+def _with_most(most: int) -> Callable[[dict[str, Any]], None]:
+    """Adds the maximum to the number in the schema of an optional field."""
+
+    def add(schema: dict[str, Any]) -> None:
+        for each in schema["anyOf"]:
+            if each["type"] == "integer":
+                each["maximum"] = most
+
+    return add
+
+
 class ReminderTimes(Input):
     """When to remind of an event."""
 
+    # The most is checked below, to say it in plain words.
     minutes_before: int | None = Field(
-        None, ge=0, le=40320, description="Before the event starts. Not for an all-day event."
+        None,
+        ge=0,
+        description="Before the event starts. Not for an all-day event.",
+        json_schema_extra=_with_most(MOST_MINUTES),
     )
     days_before: int | None = Field(
-        None, ge=0, le=60, description="Together with at. 0 is the day of the event."
+        None,
+        ge=0,
+        description="Together with at. 0 is the day of the event.",
+        json_schema_extra=_with_most(MOST_DAYS),
     )
     at: str | None = Field(
         None,
@@ -202,6 +222,13 @@ class ReminderTimes(Input):
 
     @model_validator(mode="after")
     def _one_way(self) -> ReminderTimes:
+        if self.minutes_before is not None and self.minutes_before > MOST_MINUTES:
+            raise ValueError(
+                f"it can be at most 4 weeks before in minutes, which is {MOST_MINUTES}. Nothing "
+                f"was saved. days_before and at go up to {MOST_DAYS} days before"
+            )
+        if self.days_before is not None and self.days_before > MOST_DAYS:
+            raise ValueError(f"it can be at most {MOST_DAYS} days before. Nothing was saved")
         if (self.days_before is None) != (self.at is None):
             raise ValueError("give days_before and at together")
         if self.minutes_before is not None and self.at is not None:
@@ -669,7 +696,8 @@ def describe_reminder(schedule: Schedule, zone: ZoneInfo) -> dict[str, Any]:
     if link.starts_at:
         starts = link.starts_at.astimezone(zone)
         described["starts"] = f"{starts:%Y-%m-%d}" if link.all_day else _local(starts, zone)
-    remind = schedule.next_at if link.snooze_of else link.remind_at
+    # A snoozed one that waits for its original has its old start in `announced`.
+    remind = schedule.next_at if link.snooze_of and not link.announced else link.remind_at
     if remind:
         described["remind_at"] = _local(remind, zone)
     if link.minutes_before is not None:

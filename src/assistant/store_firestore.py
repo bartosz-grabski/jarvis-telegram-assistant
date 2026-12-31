@@ -25,6 +25,7 @@ from assistant.models import (
     EditRecord,
     EventLink,
     Notice,
+    NoticeRow,
     PendingEdit,
     PendingEvent,
     PendingFile,
@@ -54,6 +55,7 @@ from assistant.store import (
     new_run,
     pick_active,
     pick_stuck,
+    rows_update,
     schedule_update,
     sorted_edits,
     sorted_replies,
@@ -111,13 +113,14 @@ class FirestoreStore:
         finished: bool = False,
         copy: Schedule | None = None,
         tap: str = "",
+        read: list[NoticeRow] | None = None,
     ) -> T | None:
         ref = self._db.collection(CLAIMED_IN[cls]).document(id)
 
         @async_transactional
         async def claim(tx: AsyncTransaction) -> T | None:
             doc = await _read(ref, tx)
-            update = claim_update(doc, field, free, taken, now, finished, tap)
+            update = claim_update(doc, field, free, taken, now, finished, tap, read)
             if update is None:
                 return None
             tx.update(ref, update)
@@ -321,11 +324,25 @@ class FirestoreStore:
     async def get_notice(self, id: str) -> Notice | None:
         return await self._get("notices", Notice, id)
 
+    async def open_notices(self, now: datetime) -> list[Notice]:
+        # Used ones are left out here, because a query for both would need an index of its own.
+        query = self._db.collection("notices").where(filter=FieldFilter("expires_at", ">", now))
+        docs = [s.to_dict() for s in await query.get()]
+        return [from_doc(Notice, d) for d in docs if not d["used"]]
+
+    async def replace_rows(self, read: Notice, rows: list[NoticeRow]) -> bool:
+        ref = self._db.collection("notices").document(read.id)
+        return await self._update(ref, lambda doc: rows_update(doc, read, rows)) is not None
+
     async def claim_notice(
-        self, id: str, now: datetime, copy: Schedule | None = None
+        self,
+        id: str,
+        now: datetime,
+        copy: Schedule | None = None,
+        read: list[NoticeRow] | None = None,
     ) -> Notice | None:
         finished = copy is not None
-        return await self._claim(Notice, id, "used", False, True, now, finished, copy)
+        return await self._claim(Notice, id, "used", False, True, now, finished, copy, read=read)
 
     async def finish_claim(self, claimed: Claimed) -> bool:
         ref = self._db.collection(CLAIMED_IN[type(claimed)]).document(claimed.id)

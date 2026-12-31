@@ -838,3 +838,346 @@ async def test_only_links_to_that_series_are_saved(world):
     other = await world.remind()
     await split(world, THIRD)
     assert await world.store.schedules() == [other]
+
+
+# Snooze and splits
+
+T1, T4 = "s_20270104T130000Z", "s_20270107T130000Z"
+AT_15 = "Reminder: Yoga at 15:00"
+
+
+async def yoga_was_sent(world: World, every: bool) -> str:
+    world.yoga("FREQ=DAILY")
+    await world.remind("s" if every else T1, every=every)
+    assert await world.until("01-04 13:31") == [("01-04 13:30", "Reminder: Yoga at 14:00")]
+    return world.notice()
+
+
+@pytest.mark.parametrize("every", [False, True])
+@pytest.mark.parametrize("later", ["01-04 13:31", "01-04 13:40"])
+async def test_snooze_on_a_message_from_before_a_split(world, every, later):
+    notice = await yoga_was_sent(world, every)
+    await split(world, T1)
+    assert await world.until(later) == []
+    said = await world.schedules.snooze(notice)
+    assert "It has moved: Yoga at 15:00" in said
+    assert await world.until("01-04 15:10") == [("01-04 14:30", AT_15)]
+
+
+@pytest.mark.parametrize("every", [False, True])
+async def test_snooze_after_a_split_without_the_original(world, every):
+    notice = await yoga_was_sent(world, every)
+    await world.store.delete_schedule("r-s" if every else f"r-{T1}")
+    await split(world, T1)
+    assert "2027-01-04 14:31" in await world.schedules.snooze(notice)
+    assert await world.until("01-04 15:10") == [("01-04 14:31", AT_15)]
+
+
+@pytest.mark.parametrize("every", [False, True])
+@pytest.mark.parametrize("original", [False, True])
+async def test_snooze_after_a_split_while_google_is_down(world, every, original):
+    notice = await yoga_was_sent(world, every)
+    if not original:
+        await world.store.delete_schedule("r-s" if every else f"r-{T1}")
+    await split(world, T1)
+    world.google._fail_on = "get"
+    assert "2027-01-04 14:00" in await world.schedules.snooze(notice)
+    world.google._fail_on = ""
+    when = "01-04 14:30" if original else "01-04 14:00"
+    assert await world.until("01-04 15:10") == [(when, AT_15)]
+    assert not [id for id in await world.saved() if id.startswith("snooze")]
+
+
+@pytest.mark.parametrize("every", [False, True])
+async def test_the_original_says_the_new_time_just_before_the_copy_is_due(world, every):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s" if every else T1, every=every, minutes=120)
+    await world.until("01-04 12:01")
+    await split(world, T1)
+    world.google._fail_on = "get"
+    assert "2027-01-04 13:01" in await world.snooze()
+    world.google._fail_on = ""
+    assert await world.until("01-04 15:10") == [("01-04 13:00", AT_15)]
+
+
+@pytest.mark.parametrize("every", [False, True])
+@pytest.mark.parametrize("original", [False, True])
+@pytest.mark.parametrize("down", [False, True])
+async def test_snooze_after_two_splits(world, every, original, down):
+    world.yoga("FREQ=DAILY")
+    id = "s" if every else T4
+    await world.remind(id, every=every, minutes=26 * 60)
+    await world.until("01-06 12:01", 5)
+    notice = world.notice()
+    if not original:
+        await world.store.delete_schedule(f"r-{id}")
+    await split(world, THIRD)
+    new = next(id for id in world.google.events_by_id if id != "s")
+    await split(world, f"{new}_20270107T140000Z", key="k2")
+    world.google._fail_on = "get" if down else ""
+    said = await world.schedules.snooze(notice)
+    world.google._fail_on = ""
+    assert ("It has moved: Yoga on 2027-01-07 at 16:00" in said) == (original and not down)
+    texts = [text for _, text in await world.until("01-07 16:10", 5)]
+    about = [line for text in texts for line in text.splitlines() if "2027-01-07" in line]
+    assert about == ["Reminder: Yoga on 2027-01-07 at 16:00"]
+
+
+async def test_snooze_on_one_of_an_old_series_that_goes_on_next_to_the_new_one(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True)
+    world.google.before["patch"] = [http_error(400)]
+    assert await split(world, T1) == "both"
+    assert (await world.until("01-04 13:31"))[-1][1] == "Reminder: Yoga at 14:00"
+    assert "2027-01-04 14:00" in await world.snooze()
+    assert await world.until("01-04 14:10") == [("01-04 14:00", "Reminder: Yoga at 14:00")]
+
+
+async def test_a_message_between_the_links_and_the_split_itself(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True)
+    await world.until("01-04 13:29")
+    follow = world.calendars._follow
+
+    async def follow_and_tick(*args: Any) -> None:
+        await follow(*args)
+        assert await world.tick("01-04 13:30") == ["Reminder: Yoga at 14:00"]
+
+    world.calendars._follow = follow_and_tick
+    assert await split(world, T1) == "saved"
+    assert "It has moved: Yoga at 15:00" in await world.snooze()
+
+
+@pytest.mark.parametrize("every", [False, True])
+async def test_a_split_during_the_tap(world, every, monkeypatch):
+    notice = await yoga_was_sent(world, every)
+    look = world.calendars.look
+
+    async def look_then_split(link: EventLink, now: datetime) -> Any:
+        monkeypatch.setattr(world.calendars, "look", look)
+        found = await look(link, now)
+        await split(world, T1)
+        return found
+
+    monkeypatch.setattr(world.calendars, "look", look_then_split)
+    assert "It has moved: Yoga at 15:00" in await world.schedules.snooze(notice)
+    assert await world.until("01-04 15:10") == [("01-04 14:30", AT_15)]
+
+
+async def test_a_split_just_before_the_message_is_sent(world, monkeypatch):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True)
+    await world.until("01-04 13:29")
+    save = world.store.save_notice
+
+    async def split_then_save(notice: Any) -> None:
+        monkeypatch.setattr(world.store, "save_notice", save)
+        await split(world, T1)
+        await save(notice)
+
+    monkeypatch.setattr(world.store, "save_notice", split_then_save)
+    assert await world.until("01-04 15:10") == [("01-04 14:30", AT_15)]
+
+
+async def test_links_saved_at_the_last_try_are_enough(world, monkeypatch):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True)
+    move, tries = world.store.move_schedule, []
+
+    async def busy(*args: Any, **options: Any) -> bool:
+        tries.append(1)
+        return len(tries) == 5 and await move(*args, **options)
+
+    monkeypatch.setattr(world.store, "move_schedule", busy)
+    assert await split(world, THIRD) == "saved" and len(tries) == 5
+
+
+# A snoozed copy and its original: one of them always says what happened, and only one
+
+
+def last_first(world: World, first: str, how: str) -> None:
+    """The original or the copy ends first: in the same tick, or a tick earlier."""
+    if how == "tick":
+        later = "original" if first == "copy" else "copy"
+        for id, doc in world.store._docs["schedules"].items():
+            if id.startswith("snooze") == (later == "copy"):
+                doc["next_at"] = at("01-04 14:01").astimezone(UTC)
+        return
+    look = world.calendars.look
+
+    async def slower(link: EventLink, now: datetime) -> Any:
+        found = await look(link, now)
+        if bool(link.snooze_of) != (first == "copy"):
+            await asyncio.sleep(0.05)
+        return found
+
+    world.calendars.look = slower
+
+
+@pytest.mark.parametrize("first", ["original", "copy"])
+@pytest.mark.parametrize("how", ["look", "tick"])
+@pytest.mark.parametrize("what", ["one", "of every", "every", "last of every"])
+async def test_one_cancelled_in_its_last_minutes_is_said_once(world, first, how, what):
+    if what == "one":
+        world.dentist()
+        await world.remind()
+    else:
+        world.yoga("FREQ=DAILY;COUNT=1" if what == "last of every" else "FREQ=DAILY")
+        await world.remind("s", every=True)
+    await world.until("01-04 13:31")
+    assert "14:00" in await world.snooze()
+    assert await world.until("01-04 13:57") == []
+    if what == "of every":
+        world.google.cancel(T1)
+    else:
+        del world.google.events_by_id["e" if what == "one" else "s"]
+    last_first(world, first, how)
+    [(when, text)] = await world.until("01-04 14:20")
+    assert when <= "01-04 14:02"
+    assert "can't find" in text or "no more events" in text
+    assert await world.saved() == (["r-s"] if what == "of every" else [])
+
+
+@pytest.mark.parametrize("first", ["original", "copy"])
+@pytest.mark.parametrize("how", ["look", "tick"])
+@pytest.mark.parametrize("every", [False, True])
+@pytest.mark.parametrize("start", ["01-04 13:58", "01-04 18:00"])
+async def test_one_moved_in_its_last_minutes_is_said_once(world, first, how, every, start):
+    await yoga_was_sent(world, every)
+    await world.snooze()
+    await world.until("01-04 13:57")
+    world.move(T1, start, "01-04 19:00")
+    last_first(world, first, how)
+    [(when, text)] = await world.until("01-04 19:10")
+    if start == "01-04 18:00":
+        assert (when, text) == ("01-04 17:30", "Reminder: Yoga at 18:00")
+    else:
+        assert "Yoga at 13:58 has already started" in text and when <= "01-04 14:01"
+    assert not [id for id in await world.saved() if id.startswith("snooze")]
+
+
+@pytest.mark.parametrize("every", [False, True])
+@pytest.mark.parametrize("down", [False, True])
+async def test_one_moved_and_then_cancelled_is_said_once(world, every, down):
+    await yoga_was_sent(world, every)
+    await world.snooze()
+    await world.until("01-04 13:57")
+    world.move(T1, "01-04 18:00", "01-04 19:00")
+    # The copy sees the move before the original does.
+    last_first(world, "copy", "tick")
+    assert await world.until("01-04 14:00") == []
+    if down:
+        # Neither says the old time, which is known to be wrong.
+        world.google._fail_on = "get"
+        assert await world.until("01-04 15:00") == []
+        world.google._fail_on = ""
+    del world.google.moved[T1]
+    world.google.cancel(T1)
+    [(_, text)] = await world.until("01-04 19:10")
+    assert "can't find Yoga at" in text
+    assert not [id for id in await world.saved() if id.startswith("snooze")]
+
+
+async def test_a_copy_is_sent_if_the_original_will_not_say_the_new_time(world):
+    await yoga_was_sent(world, True)
+    await world.snooze()
+    world.move(T1, "01-04 18:00", "01-04 19:00")
+    # As after a change of the reminder's time that has passed for this one.
+    link = world.store._docs["schedules"]["r-s"]["event"]
+    link["announced"] = {key: at("01-04 18:00") for key in link["announced"]}
+    assert await world.until("01-04 19:10") == [("01-04 14:00", "Reminder: Yoga at 18:00")]
+
+
+async def test_snooze_on_an_older_message_while_google_is_down(world):
+    world.dentist()
+    await world.remind(minutes=120)
+    await world.until("01-04 12:00", 5)
+    older = world.notice()
+    world.move("e", "01-04 14:30", "01-04 15:00")
+    await world.until("01-04 12:35", 5)
+    world.google._fail_on = "get"
+    assert "2027-01-04 13:35" in await world.schedules.snooze(older)
+    world.google._fail_on = ""
+    assert await world.until("01-04 14:35", 5) == [
+        ("01-04 13:35", "Reminder: Dentist at 14:30, Main St")
+    ]
+
+
+# The longest lead
+
+
+async def test_a_daily_series_cut_short_with_the_longest_lead(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True, days_before=60, at=time(8))
+    await world.until("01-08 09:00", 60)
+    world.google.events_by_id["s"]["recurrence"] = ["RRULE:FREQ=DAILY;COUNT=5"]
+    [schedule] = await world.store.schedules()
+    world.google.calls.clear()
+    linked = await world.calendars.look(schedule.event, world.clock.now)
+    assert len(world.google.calls) <= 8
+    assert [e.id for e in linked.events] == ["s_20270108T130000Z"]
+
+
+async def test_one_moved_far_away_is_found_in_a_series_cut_short(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True, days_before=60, at=time(8))
+    await world.until("01-08 09:00", 60)
+    world.google.events_by_id["s"]["recurrence"] = ["RRULE:FREQ=DAILY;COUNT=5"]
+    world.move("s_20270107T130000Z", "12-20 14:00", "12-20 15:00")
+    [schedule] = await world.store.schedules()
+    linked = await world.calendars.look(schedule.event, world.clock.now)
+    assert "s_20270107T130000Z" in [e.id for e in linked.events]
+
+
+def endless(world: World) -> EventLink:
+    """52 dates were announced for a daily series. Then none of them can be found in it."""
+    world.yoga("FREQ=DAILY")
+    whole = from_google(HOME, world.google._find("s"))
+    days = [at("01-05 14:00") + timedelta(days=n) for n in range(52)]
+    world.calendars._coming = nothing
+    return EventLink(
+        HOME, "", "s", every=True, days_before=60, at=time(8), series_zone=whole.zone,
+        series_start=whole.start.isoformat(), looked_at=at("01-04 09:00"),
+        announced={f"{day:%Y-%m-%dT%H:%M:%S}": day for day in days},
+    )  # fmt: skip
+
+
+async def nothing(*_: Any) -> list:
+    return []
+
+
+def test_many_single_lookups_of_an_endless_series_share_the_time():
+    """After a change from every day to once a week, each date that is missing is looked up."""
+
+    async def look() -> tuple[int, float]:
+        world = World()
+        link, looked_up = endless(world), []
+        whole = from_google(HOME, world.google._find("s"))
+
+        async def find(*_: Any) -> Any:
+            return whole
+
+        async def planned_for(*args: Any) -> list:
+            looked_up.append(args)
+            await asyncio.sleep(1)
+            return []
+
+        world.calendars.find, world.calendars._planned_for = find, planned_for
+        started = asyncio.get_running_loop().time()
+        await world.calendars.look(link, world.clock.now)
+        return len(looked_up), asyncio.get_running_loop().time() - started
+
+    with asyncio.Runner(loop_factory=FastLoop) as runner:
+        looked_up, took = runner.run(look())
+    assert looked_up == 52 and took <= 7
+
+
+async def test_a_calendar_that_closes_during_many_lookups_counts_as_closed(world):
+    link = endless(world)
+
+    async def closed(*_: Any) -> list:
+        raise CalendarClosed("closed")
+
+    world.calendars._planned_for = closed
+    with pytest.raises(CalendarClosed):
+        await world.calendars.look(link, world.clock.now)

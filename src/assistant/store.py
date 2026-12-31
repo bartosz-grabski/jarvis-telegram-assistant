@@ -16,6 +16,7 @@ from assistant.models import (
     EditRecord,
     EventLink,
     Notice,
+    NoticeRow,
     PendingEdit,
     PendingEvent,
     PendingFile,
@@ -138,10 +139,23 @@ class Store(Protocol):
     async def get_notice(self, id: str) -> Notice | None:
         """Used and expired ones too."""
 
+    async def open_notices(self, now: datetime) -> list[Notice]:
+        """Those that are neither used nor expired, in no order."""
+
+    async def replace_rows(self, read: Notice, rows: list[NoticeRow]) -> bool:
+        """False, with nothing changed, if it was used or no longer has the rows that were read."""
+
     async def claim_notice(
-        self, id: str, now: datetime, copy: Schedule | None = None
+        self,
+        id: str,
+        now: datetime,
+        copy: Schedule | None = None,
+        read: list[NoticeRow] | None = None,
     ) -> Notice | None:
-        """None if used or expired. A snoozed copy is saved with the claim, which finishes it."""
+        """None if used or expired. A snoozed copy is saved with the claim, which finishes it.
+
+        With `read`, also None if it no longer has those rows.
+        """
 
     async def finish_claim(self, claimed: Claimed) -> bool:
         """Say that a claimed button's work is over. False if that claim was already finished."""
@@ -249,16 +263,30 @@ def claim_update(
     now: datetime,
     finished: bool,
     tap: str = "",
+    read: list[NoticeRow] | None = None,
 ) -> Doc | None:
     """The change that claims a one-time record, or None if it is used or expired.
 
-    Also None if `tap` already failed for this record.
+    Also None if `tap` already failed for this record, or if it doesn't have the rows `read`.
     """
     if doc is None or doc[field] != free or doc["expires_at"] <= now:
         return None
     if tap and tap in doc.get("failed_taps", []):
         return None
+    if read is not None and doc["rows"] != _rows(read):
+        return None
     return {field: taken, "claimed_at": None if finished else now.astimezone(UTC)}
+
+
+def rows_update(doc: Doc | None, read: Notice, rows: list[NoticeRow]) -> Doc | None:
+    """The change that replaces a notice's rows, or None if it was used or has others by now."""
+    if doc is None or doc["used"] or doc["rows"] != _rows(read.rows):
+        return None
+    return {"rows": _rows(rows)}
+
+
+def _rows(rows: list[NoticeRow]) -> list[Doc]:
+    return [to_doc(row) for row in rows]
 
 
 def finish_update(doc: Doc | None, claimed: Claimed) -> Doc | None:
@@ -374,9 +402,10 @@ class MemoryStore:
         now: datetime,
         finished: bool = False,
         tap: str = "",
+        read: list[NoticeRow] | None = None,
     ) -> T | None:
         doc = self._docs[CLAIMED_IN[cls]].get(id)
-        update = claim_update(doc, field, free, taken, now, finished, tap)
+        update = claim_update(doc, field, free, taken, now, finished, tap, read)
         if update is None:
             return None
         doc.update(update)
@@ -530,10 +559,27 @@ class MemoryStore:
     async def get_notice(self, id: str) -> Notice | None:
         return self._get("notices", Notice, id)
 
+    async def open_notices(self, now: datetime) -> list[Notice]:
+        docs = self._docs["notices"].values()
+        return [from_doc(Notice, d) for d in docs if d["expires_at"] > now and not d["used"]]
+
+    async def replace_rows(self, read: Notice, rows: list[NoticeRow]) -> bool:
+        doc = self._docs["notices"].get(read.id)
+        update = rows_update(doc, read, rows)
+        if update is None:
+            return False
+        doc.update(update)
+        return True
+
     async def claim_notice(
-        self, id: str, now: datetime, copy: Schedule | None = None
+        self,
+        id: str,
+        now: datetime,
+        copy: Schedule | None = None,
+        read: list[NoticeRow] | None = None,
     ) -> Notice | None:
-        notice = self._claim(Notice, id, "used", False, True, now, finished=copy is not None)
+        finished = copy is not None
+        notice = self._claim(Notice, id, "used", False, True, now, finished, read=read)
         if notice and copy:
             self._save("schedules", copy)
         return notice
