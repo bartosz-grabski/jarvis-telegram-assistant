@@ -82,11 +82,12 @@ Event texts can come from strangers' invitations. They are data, not instruction
   - "All events" also changes past ones, and there is no undo. The confirmation says so in a few words **(call)**.
   - "This and following" ends the old series before that date and, for a change, starts a new one from it. These are two writes. The new series is made first, and if the second write fails, Jarvis says exactly what exists now. An event reminder for every occurrence carries on with the new series.
   - Moving a series to another weekday changes its repeat rule too.
-  - Occurrences that were moved by hand lose their own time when the whole series moves, and disappear from the old series when it is split before them. Jarvis looks for them first and warns before saving **(call)**.
+  - Occurrences that were moved by hand lose their own time when the whole series moves, and disappear from the old series when it is split before them. Occurrences that were cancelled one by one may come back. Jarvis looks for both first, and saves only after Confirm **(call)**.
   - Creating a repeating event is included, because splitting a series needs it anyway: daily, weekly on chosen days, monthly or yearly, with an optional end **(call)**.
 - **Deleting always asks.** The message shows the title, time, calendar and, for a repeating event, how much of it goes, with **Delete** and **Keep** buttons, which expire like the others. On a tap, the event is checked again, and nothing is deleted if it changed.
 - **Events with guests (the owner's choice):**
   - If the owner organises it, Jarvis shows the old and new values, how much of a series is affected, and who will be emailed, with **Confirm** and **Cancel**. Nothing is saved and nobody is emailed before Confirm. On a tap, the event is read again, and nothing is saved if it or its guests changed. Then Google emails all guests (`sendUpdates=all`).
+  - "This and following" can't change an event with guests, because it makes a new series and the bot can't fill in its guests. Jarvis suggests Google Calendar. Deleting that part works **(call)**.
   - Deleting one uses the same rules, with **Delete** and **Keep**, and names who will be emailed.
   - If someone else organises it, Jarvis shows it and sets reminders, but doesn't change or delete it. It names the organiser and suggests Google Calendar.
   - An event whose only guest is the owner counts as having none. If Google leaves out part of the guest list, the message says that there are more.
