@@ -57,7 +57,7 @@ Write them together in `limits`, without `limits.` in front. All are whole numbe
 | `limits.file_mb` | 10 | MB | The biggest file that Jarvis reads. Telegram gives bots only files of up to 20 MB, so a higher value helps only for files in the folder |
 | `limits.pdf_pages` | 50 | pages | The longest PDF that Jarvis reads |
 | `limits.calendar_days` | 62 | days | The longest stretch of the calendar that Jarvis lists at once |
-| `limits.calendar_events` | 200 | events | The most events in one listing. A longer list says that it was cut off |
+| `limits.calendar_events` | 200 | events | The most events in one listing. A longer list says that it was cut off. Also how many events of a series are checked before it is moved or split |
 | `limits.wrap_up` | 135 | seconds | Internal: when Claude is told to finish. Keep it below `stop` |
 | `limits.google_call` | 15 | seconds | Internal: how long one call to Google may take |
 | `limits.max_rounds` | 15 | steps | Internal: how many times Claude may use its tools in one request |

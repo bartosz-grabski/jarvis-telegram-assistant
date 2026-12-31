@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -8,9 +8,12 @@ from assistant.events import (
     Event,
     EventRepeat,
     days_of,
+    end_before,
     from_google,
     has_values,
     new_times,
+    rest_of,
+    shift_rule,
     show_when,
     starts_at,
     to_google_times,
@@ -337,3 +340,121 @@ def test_an_event_has_the_values_that_were_sent():
     all_day = to_google_times(date(2027, 1, 4), date(2027, 1, 5), "UTC")
     assert not has_values(found, all_day)
     assert has_values(event("2027-01-04", "2027-01-06"), all_day)
+
+
+@pytest.mark.parametrize(
+    ("given", "same"),
+    [
+        ("RRULE:COUNT=4;byday=we,mo;FREQ=WEEKLY", True),
+        ("RRULE:FREQ=WEEKLY;INTERVAL=1;WKST=MO;BYDAY=+MO,WE;COUNT=4", True),
+        ("RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=5", False),
+        ("RRULE:FREQ=WEEKLY;BYDAY=MO,TH;COUNT=4", False),
+        ("RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=4;WKST=SU", False),
+        ("EXDATE:20270106T130000Z", False),
+    ],
+)
+def test_a_rule_is_compared_by_its_meaning(given, same):
+    found = timed(recurrence=["RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=4"])
+    assert has_values(found, {"recurrence": [given]}) == same
+
+
+# Rules of a series
+
+
+def rrule(text: str) -> tuple[str, ...]:
+    return (f"RRULE:{text}",)
+
+
+@pytest.mark.parametrize(
+    ("rule", "days", "shifted"),
+    [
+        ("FREQ=WEEKLY;BYDAY=MO", 2, "FREQ=WEEKLY;BYDAY=WE"),
+        ("FREQ=WEEKLY;BYDAY=MO,WE;COUNT=5", 1, "FREQ=WEEKLY;BYDAY=TU,TH;COUNT=5"),
+        ("FREQ=WEEKLY;BYDAY=MO", -1, "FREQ=WEEKLY;BYDAY=SU"),
+        ("FREQ=WEEKLY;BYDAY=MO,FR", 7, "FREQ=WEEKLY;BYDAY=MO,FR"),
+        ("FREQ=WEEKLY", 2, "FREQ=WEEKLY"),
+        ("FREQ=DAILY;INTERVAL=3", 1, "FREQ=DAILY;INTERVAL=3"),
+        ("FREQ=WEEKLY;BYDAY=2TU", 1, None),
+        ("FREQ=MONTHLY;BYDAY=2TU", 1, None),
+        ("FREQ=MONTHLY;BYDAY=2TU", 7, None),
+        ("FREQ=MONTHLY;BYDAY=2TU", 0, "FREQ=MONTHLY;BYDAY=2TU"),
+        ("FREQ=MONTHLY;BYMONTHDAY=5", 3, "FREQ=MONTHLY;BYMONTHDAY=8"),
+        ("FREQ=MONTHLY;BYMONTHDAY=5", -5, None),
+        ("FREQ=MONTHLY;BYMONTHDAY=5", 24, None),  # Not every month has a 29th.
+        ("FREQ=MONTHLY;BYMONTHDAY=31", -3, None),
+        ("FREQ=MONTHLY;BYMONTHDAY=-1", -1, None),
+        ("FREQ=MONTHLY;BYSETPOS=1;BYDAY=MO", 1, None),
+        ("FREQ=WEEKLY;BYMONTH=1", 1, None),
+        ("FREQ=DAILY;BYHOUR=9", 0, None),
+        ("FREQ=HOURLY", 1, None),
+        # Every second week: the days must stay in the same week as each other.
+        ("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE", 1, "FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,TH"),
+        ("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR", 3, None),
+        ("FREQ=WEEKLY;INTERVAL=2;BYDAY=FR", 3, "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO"),
+        ("FREQ=WEEKLY;UNTIL=20270131", 2, "FREQ=WEEKLY;UNTIL=20270202"),
+        ("FREQ=WEEKLY;UNTIL=soon", 2, None),
+    ],
+)
+def test_a_rule_moves_by_days_only_if_that_is_safe(rule, days, shifted):
+    assert shift_rule(rrule(rule), days) == (rrule(shifted) if shifted else None)
+
+
+@pytest.mark.parametrize("extra", ["RRULE:FREQ=DAILY", "RDATE:20270106", "EXDATE:20270106"])
+def test_a_rule_of_several_lines_is_not_moved(extra):
+    assert shift_rule((*rrule("FREQ=WEEKLY"), extra), 1) is None
+    assert shift_rule((), 1) is None
+
+
+@pytest.mark.parametrize(
+    ("rule", "start", "days", "safe"),
+    [
+        ("FREQ=MONTHLY", date(2027, 1, 5), 3, True),
+        ("FREQ=MONTHLY", date(2027, 1, 28), 1, False),
+        ("FREQ=MONTHLY", date(2027, 1, 31), -4, False),
+        ("FREQ=YEARLY", date(2027, 12, 31), -1, True),
+        ("FREQ=YEARLY", date(2027, 1, 31), 1, False),
+        ("FREQ=YEARLY", date(2028, 2, 28), 1, False),
+        ("FREQ=YEARLY", date(2028, 2, 29), -1, False),
+        ("FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=5", date(2027, 1, 5), 1, True),
+    ],
+)
+def test_a_rule_without_a_day_takes_it_from_the_start(rule, start, days, safe):
+    moved = shift_rule(rrule(rule), days, start)
+    assert (moved is not None) == safe
+
+
+@pytest.mark.parametrize(
+    ("until", "hours", "moved"),
+    [
+        ("20270131T225959Z", 2, "20270201T005959Z"),
+        ("20270131T225959Z", -3, "20270131T195959Z"),
+        # By the local clock: 23:59:59 in winter to 00:59:59 in summer time.
+        ("20270327T225959Z", 25, "20270328T225959Z"),
+    ],
+)
+def test_the_end_of_a_series_moves_with_it(until, hours, moved):
+    shift = timedelta(hours=hours)
+    rule = rrule(f"FREQ=DAILY;UNTIL={until}")
+    assert shift_rule(rule, 0, MONDAY, shift) == rrule(f"FREQ=DAILY;UNTIL={moved}")
+
+
+def test_a_series_ends_before_a_date():
+    third = local("2027-01-18T14:00")
+    ended = rrule("FREQ=WEEKLY;UNTIL=20270118T125959Z")
+    assert end_before(rrule("FREQ=WEEKLY"), third) == ended
+    assert end_before(rrule("FREQ=WEEKLY;COUNT=4"), third) == ended
+    assert end_before(rrule("FREQ=WEEKLY;UNTIL=20280101T000000Z"), third) == ended
+    assert end_before(ended, third) == ended
+    assert end_before(rrule("FREQ=DAILY;COUNT=4"), date(2027, 1, 6)) == rrule(
+        "FREQ=DAILY;UNTIL=20270105"
+    )
+    several = (*rrule("FREQ=WEEKLY"), "EXDATE:20270111T130000Z")
+    assert end_before(several, third) == (*ended, "EXDATE:20270111T130000Z")
+
+
+def test_the_rest_of_a_series_has_the_events_that_are_left():
+    assert rest_of(rrule("FREQ=WEEKLY;COUNT=4;BYDAY=MO"), 2) == rrule(
+        "FREQ=WEEKLY;COUNT=2;BYDAY=MO"
+    )
+    for rule in ("FREQ=WEEKLY", "FREQ=WEEKLY;UNTIL=20270131"):
+        assert rest_of(rrule(rule), 2) == rrule(rule)

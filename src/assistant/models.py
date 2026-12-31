@@ -80,7 +80,8 @@ class PendingFile:
 class PendingEvent:
     """A change or deletion of an event, waiting for Confirm or Delete, or for Cancel or Keep.
 
-    `version` is of the event and its series as shown. `body` is Google's, and empty to delete.
+    `version` is of the event and its series as shown. `body` is Google's, and empty to delete. For
+    a change to "following", it is the whole new series.
     """
 
     id: str
@@ -97,6 +98,10 @@ class PendingEvent:
     claimed_at: datetime | None = None
     # Telegram's IDs of taps that did nothing. It can deliver one again, which must not count.
     failed_taps: list[str] = field(default_factory=list)
+    # For more than one event of a series:
+    series_id: str = ""
+    split: str = ""  # for "following", the original start of its first event, in local time
+    risks: str = ""  # the mark of what the message warned about
 
     @property
     def labels(self) -> tuple[str, str]:

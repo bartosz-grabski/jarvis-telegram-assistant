@@ -730,9 +730,8 @@ async def test_one_occurrence_can_be_deleted_and_says_so(delete, google, asked):
     ("id", "scope", "why"),
     [
         ("s_20270105T130000Z", None, "ask_choice"),
-        ("s_20270105T130000Z", "following", "yet"),
-        ("s_20270105T130000Z", "all", "yet"),
         ("s", "this", "whole series"),
+        ("s", "following", "list_events"),
         ("e", "all", "doesn't repeat"),
     ],
 )
@@ -775,14 +774,6 @@ async def test_one_occurrence_is_changed_alone(change, call, google):
     assert event["when"] == f"{NEXT} 16:00-17:00"
     listed_now = (await listed(call, DAY, "2027-01-07"))["events"]
     assert [e["title"] for e in listed_now] == ["s", "New", "s", "s"]
-
-
-@pytest.mark.parametrize("scope", ["following", "all"])
-async def test_more_than_one_occurrence_cannot_be_changed_yet(change, google, sent, scope):
-    add_series(google)
-    content = await error(change(SECOND, scope=scope, title="New"))
-    assert "can't" in content and "yet" in content and "Google Calendar" in content
-    assert sent == []
 
 
 async def test_a_whole_series_is_not_taken_for_one_occurrence(change, google, sent):

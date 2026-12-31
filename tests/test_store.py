@@ -73,8 +73,9 @@ def event_request(id: str, expires_at: datetime = LATER) -> PendingEvent:
     # None clears a field at Google, so it must come back as None.
     body = {"summary": "Przegląd", "start": {"dateTime": "2027-01-04T14:00:00", "date": None}}
     return PendingEvent(
-        id, "change", "this", "c1", "e1", "v1", "Review", body, tell=True, expires_at=expires_at
-    )
+        id, "change", "following", "c1", "e1", "v1", "Review", body, True, expires_at,
+        series_id="s1", split="2027-01-18T14:00:00+01:00", risks="m1",
+    )  # fmt: skip
 
 
 def schedule(id: str, next_at: datetime = NOW, **fields) -> Schedule:

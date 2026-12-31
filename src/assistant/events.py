@@ -2,9 +2,10 @@
 
 import hashlib
 import json
+from calendar import monthrange
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -13,6 +14,7 @@ NO_TITLE = "(no title)"
 DETAILS = {"summary", "creator", "organizer"}
 FREQUENCIES = {"day": "DAILY", "week": "WEEKLY", "month": "MONTHLY", "year": "YEARLY"}
 WEEKDAY_CODES = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+LOOKS = ("colorId", "visibility", "transparency")
 USUAL_LENGTH = timedelta(hours=1)
 
 
@@ -44,6 +46,7 @@ class Event:
     declined: bool = False
     busy_only: bool = False
     has_extras: bool = False  # a video link or files
+    looks: tuple[tuple[str, str], ...] = ()  # those of LOOKS that aren't the usual ones
 
     @property
     def all_day(self) -> bool:
@@ -97,6 +100,7 @@ def from_google(calendar_id: str, item: dict) -> Event:
         declined=any(a.get("self") and a.get("responseStatus") == "declined" for a in attendees),
         busy_only=item.get("visibility") == "private" and not DETAILS & item.keys(),
         has_extras=any(item.get(k) for k in ("hangoutLink", "conferenceData", "attachments")),
+        looks=tuple((name, item[name]) for name in LOOKS if item.get(name)),
     )
 
 
@@ -145,6 +149,14 @@ def without_ids(event: Event, ids: Sequence[str]) -> Event:
 
     guests = tuple(name(guest) for guest in event.guests)
     return replace(event, organiser=name(event.organiser), guests=guests)
+
+
+def original_start(event: Event) -> datetime | date:
+    """When it was planned, also if it was moved by hand. Of a series, its first start."""
+    text = event.original_start
+    if not text:
+        return event.start
+    return datetime.fromisoformat(text) if "T" in text else date.fromisoformat(text)
 
 
 def midnight(day: date, zone: ZoneInfo) -> datetime:
@@ -243,11 +255,14 @@ def _value(event: Event, name: str) -> object:
         "description": event.description,
         "start": event.start,
         "end": event.end,
+        "recurrence": _meaning(event.rule),
     }
     return fields[name]
 
 
-def _wanted(name: str, value: str | dict) -> object:
+def _wanted(name: str, value: str | dict | list[str]) -> object:
+    if isinstance(value, list):
+        return _meaning(value)
     if not isinstance(value, dict):
         return value
     time = _time({key: part for key, part in value.items() if part})
@@ -285,3 +300,159 @@ def _last_moment(until: date, start: datetime | date) -> str:
         raise ValueError("The event would stop repeating before it starts.")
     end = midnight(until + timedelta(days=1), start.tzinfo).astimezone(UTC) - timedelta(seconds=1)
     return f"{end:%Y%m%dT%H%M%SZ}"
+
+
+# Rules of a series, as Google gives them: a line such as "RRULE:FREQ=WEEKLY;BYDAY=MO", and in
+# some series more lines with single dates.
+
+
+def is_rrule(line: str) -> bool:
+    return line.upper().startswith("RRULE:")
+
+
+def rule_parts(line: str) -> dict[str, str]:
+    pairs = (part.partition("=") for part in line.upper().removeprefix("RRULE:").split(";"))
+    return {name: value for name, _, value in pairs if name}
+
+
+def _to_line(parts: dict[str, str]) -> str:
+    return "RRULE:" + ";".join(f"{name}={value}" for name, value in parts.items())
+
+
+def _meaning(rule: Sequence[str]) -> frozenset:
+    """The same for rules that differ only in order, letter case or what is usual anyway."""
+    lines = []
+    for line in rule:
+        if not is_rrule(line):
+            lines.append(line.upper())
+            continue
+        parts = {"INTERVAL": "1", "WKST": "MO"} | rule_parts(line)
+        lines.append(
+            frozenset(
+                (name, frozenset(part.removeprefix("+") for part in value.split(",")))
+                for name, value in parts.items()
+            )
+        )
+    return frozenset(lines)
+
+
+def same_rule(one: Sequence[str], other: Sequence[str]) -> bool:
+    return _meaning(one) == _meaning(other)
+
+
+def end_before(rule: tuple[str, ...], start: datetime | date) -> tuple[str, ...]:
+    """The series then has no event at `start` or later. Google wants the end in UTC."""
+    if isinstance(start, datetime):
+        until = f"{start.astimezone(UTC) - timedelta(seconds=1):%Y%m%dT%H%M%SZ}"
+    else:
+        until = f"{start - timedelta(days=1):%Y%m%d}"
+
+    def end(line: str) -> str:
+        parts = {name: v for name, v in rule_parts(line).items() if name not in ("COUNT", "UNTIL")}
+        return _to_line(parts | {"UNTIL": until})
+
+    return tuple(end(line) if is_rrule(line) else line for line in rule)
+
+
+def count_of(rule: tuple[str, ...]) -> int | None:
+    counts = [rule_parts(line).get("COUNT") for line in rule if is_rrule(line)]
+    return next((int(count) for count in counts if count), None)
+
+
+def rest_of(rule: tuple[str, ...], used: int) -> tuple[str, ...]:
+    """For the later part of a series, of which `used` dates came before."""
+
+    def lower(line: str) -> str:
+        parts = rule_parts(line)
+        return _to_line(parts | {"COUNT": str(int(parts["COUNT"]) - used)})
+
+    return tuple(
+        lower(line) if is_rrule(line) and "COUNT" in rule_parts(line) else line for line in rule
+    )
+
+
+def shift_rule(
+    rule: tuple[str, ...],
+    days: int,
+    start: datetime | date | None = None,
+    shift: timedelta | None = None,
+) -> tuple[str, ...] | None:
+    """For a series that moves and keeps its number of events. None: can't be done safely.
+
+    `start` is the one before the move, in the series' own zone. `shift` is by its clock, and is
+    `days` if left out. An end date moves by it, or the last event could be lost or one more added.
+    """
+    if len(rule) != 1 or not is_rrule(rule[0]):
+        return None
+    parts = rule_parts(rule[0])
+    if parts.keys() & {"BYHOUR", "BYMINUTE", "BYSECOND"}:
+        return None
+    changed = _shift_days(parts, days, start) if days else {}
+    if changed is None:
+        return None
+    if until := parts.get("UNTIL"):
+        zone = start.tzinfo if isinstance(start, datetime) else None
+        try:
+            changed["UNTIL"] = _shift_until(until, days, shift or timedelta(days), zone or UTC)
+        except ValueError:
+            return None
+    return (_to_line(parts | changed),)
+
+
+def _shift_until(until: str, days: int, shift: timedelta, zone: tzinfo) -> str:
+    if "T" not in until:
+        return f"{datetime.strptime(until, '%Y%m%d') + timedelta(days):%Y%m%d}"
+    if not until.endswith("Z"):
+        return f"{datetime.strptime(until, '%Y%m%dT%H%M%S') + shift:%Y%m%dT%H%M%S}"
+    moment = datetime.strptime(until, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+    # Without a zone in between, because the events move by the clock too.
+    clock = moment.astimezone(zone).replace(tzinfo=None) + shift
+    return f"{clock.replace(tzinfo=zone).astimezone(UTC):%Y%m%dT%H%M%SZ}"
+
+
+def _shift_days(
+    parts: dict[str, str], days: int, start: datetime | date | None
+) -> dict[str, str] | None:
+    """What changes in the rule. A rule that names no days takes them from the start."""
+    named = parts.keys() - {"FREQ", "INTERVAL", "COUNT", "UNTIL", "WKST"}
+    match parts.get("FREQ"):
+        case "DAILY" | "WEEKLY" if not named:
+            return {}
+        case "DAILY" | "WEEKLY" if named == {"BYDAY"}:
+            return _shift_weekdays(parts, days)
+        case "MONTHLY" | "YEARLY" if named <= {"BYMONTHDAY", "BYMONTH"}:
+            return _shift_month_days(parts, days, start)
+    return None
+
+
+def _shift_weekdays(parts: dict[str, str], days: int) -> dict[str, str] | None:
+    codes = parts["BYDAY"].split(",")
+    if not set(codes) <= set(WEEKDAY_CODES) or parts.get("WKST", "MO") not in WEEKDAY_CODES:
+        return None
+    moved = [WEEKDAY_CODES.index(code) + days for code in codes]
+    if parts["FREQ"] == "WEEKLY" and parts.get("INTERVAL", "1") != "1":
+        # Days that end up in different weeks would no longer belong together.
+        week_start = WEEKDAY_CODES.index(parts.get("WKST", "MO"))
+        weeks = {((day - days - week_start) % 7 + days) // 7 for day in moved}
+        if len(weeks) > 1:
+            return None
+    return {"BYDAY": ",".join(WEEKDAY_CODES[day % 7] for day in moved)}
+
+
+def _shift_month_days(
+    parts: dict[str, str], days: int, start: datetime | date | None
+) -> dict[str, str] | None:
+    """Only between days that every such month has, or some months would be skipped."""
+    named = parts.get("BYMONTHDAY")
+    if named is None and start is None:
+        return None
+    last = 28
+    if parts["FREQ"] == "YEARLY" and start and not {"BYMONTH", "BYMONTHDAY"} & parts.keys():
+        last = 28 if start.month == 2 else monthrange(start.year, start.month)[1]
+    try:
+        old = [int(day) for day in named.split(",")] if named else [start.day]
+    except ValueError:
+        return None
+    if any(not (1 <= day <= last and 1 <= day + days <= last) for day in old):
+        return None
+    return {"BYMONTHDAY": ",".join(str(day + days) for day in old)} if named else {}

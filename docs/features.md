@@ -113,14 +113,23 @@ Jarvis answers questions about the events in the calendars that you share with i
 
 It also creates events, once or repeating, and changes an event's title, time, place or description. New events go in the first calendar in `calendar_ids`. A clear request is saved without asking, unless the event has guests. An event lasts one hour if you don't say when it ends, and keeps its length if you only move its start. Nothing is saved if the event changed since Jarvis read it. If Google fails and Jarvis can't confirm whether an event was saved, it says so and asks you to check the calendar.
 
-Two things wait for a tap on a button:
+A change or deletion of a repeating event can cover:
 
-- **Deleting an event.** Jarvis shows its title, time and calendar, with **Delete** and **Keep**.
+- **only this event**;
+- **this and following events**. A change ends the old series before this event and starts a new one from it. The new one keeps the title, place, description, colour, visibility and whether you are busy. Notifications that you set in Google Calendar aren't copied. If only one of the two steps works, Jarvis says which series are in the calendar and from which date;
+- **all events**, also past ones. There is no undo.
+
+If you don't say which, Jarvis asks. A new time moves the other events by as much as the one you name, and a weekly event can move to other weekdays. The number of events stays the same.
+
+Three things wait for a tap on a button:
+
+- **Deleting an event.** Jarvis shows its title, time and calendar, and how much of a repeating event goes, with **Delete** and **Keep**.
 - **Changing an event with guests.** Jarvis shows the old and new values and who will be emailed, with **Confirm** and **Cancel**.
+- **Changing a series that could lose something.** If the series moves or is split, events that you changed one by one can lose their own time and text, and ones that you cancelled can come back. Jarvis lists up to 5 of them and the number of the rest, or says that the series is too long to check all of it. A video link or files aren't copied to a new series. **Confirm** and **Cancel** work as above.
 
-Until you tap, nothing changes and nobody is emailed. Then Jarvis reads the event again, and does nothing if it changed since the message. If the event has guests, it asks Google to email all of them, also about a deletion, and says so if it can't confirm that. An event whose only guest is you counts as having none. If Google is busy and nothing was sent, you can tap the button again.
+Until you tap, nothing changes and nobody is emailed. Then Jarvis reads the event again, and does nothing if it, or what could be lost, changed since the message. If the event has guests, it asks Google to email all of them, also about a deletion, and says so if it can't confirm that. An event whose only guest is you counts as having none. If Google is busy and nothing was sent, you can tap the button again.
 
-**Try it:** "What's my schedule for today?", "Am I free on Friday afternoon?", "Who is coming to the review?", "Add the dentist on Friday at 14:00", "Move the dentist to 15:00", "Yoga every Monday at 18:00 until June", "Delete the dentist on Friday"
+**Try it:** "What's my schedule for today?", "Am I free on Friday afternoon?", "Who is coming to the review?", "Add the dentist on Friday at 14:00", "Move the dentist to 15:00", "Yoga every Monday at 18:00 until June", "Move yoga to Tuesdays from next week on", "Delete the dentist on Friday"
 
 > Today:
 > 09:30–10:00 Stand-up
@@ -146,9 +155,9 @@ Before a change to an event with guests:
 5. Run `uv run python scripts/deploy.py`.
 6. Ask "What's my schedule for today?".
 
-**Settings and limits:** `calendar_ids`, and `time_zone` for all times, whatever zone the calendar uses. `limits.calendar_days` and `limits.calendar_events` limit one listing. Jarvis says so if a list was cut off. `limits.approval_hours` is how long the buttons work.
+**Settings and limits:** `calendar_ids`, and `time_zone` for all times, whatever zone the calendar uses. `limits.calendar_days` and `limits.calendar_events` limit one listing. Jarvis says so if a list was cut off. `limits.calendar_events` is also how many events of a series are checked before it is moved or split. `limits.approval_hours` is how long the buttons work.
 
-**It can't:** invite or remove guests, change how often an event repeats, or change or delete more than one occurrence of a repeating event at a time. It can't change or delete events that someone else organises, or birthdays, focus time, out of office and events made from Gmail. Use Google Calendar for those. [Undo](#undo) doesn't cover events. Jarvis also can't see a calendar that isn't both shared with it and listed in `calendar_ids`. If the permission hides an event's details, it sees only that you are busy.
+**It can't:** invite or remove guests, change how often an event repeats, or switch a series between all day and a time. It can't change this and following events if they have guests, because it can't add them to the new series. It refuses to move or split a series if it can't do that safely, such as moving "every second Tuesday of the month" to another day, or splitting a series with a set number of events that is too long to count. It can't change or delete events that someone else organises, or birthdays, focus time, out of office and events made from Gmail. Use Google Calendar for those. [Undo](#undo) doesn't cover events. Jarvis also can't see a calendar that isn't both shared with it and listed in `calendar_ids`. If the permission hides an event's details, it sees only that you are busy.
 
 ## Remembered facts
 

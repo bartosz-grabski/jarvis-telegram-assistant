@@ -910,16 +910,6 @@ async def test_a_lost_answer_leaves_the_emails_unconfirmed(
     assert len(google.writes) == 1
 
 
-@pytest.mark.parametrize("action", ["change", "delete"])
-@pytest.mark.parametrize("scope", ["following", "all"])
-async def test_more_than_one_event_is_refused(calendars, google, ask, action, scope):
-    add_series(google)
-    request = await ask(action, "s_20270105T080000Z", scope=scope)
-    text = await calendars.carry_out(request)
-    assert "only one event" in text and "series" in text and "Nothing was" in text
-    assert google.calls == []
-
-
 # After a tap that was cut off
 
 

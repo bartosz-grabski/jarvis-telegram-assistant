@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import AfterValidator, Field, StringConstraints
 
-from assistant.calendars import NOT_SET_UP, CalendarClosed, CalendarError, Calendars, Saved
+from assistant.calendars import NOT_SET_UP, CalendarClosed, CalendarError, Calendars, SavedPart
 from assistant.events import (
     Event,
     EventRepeat,
@@ -30,6 +30,23 @@ from assistant.events import (
     without_ids,
 )
 from assistant.models import PendingEvent
+from assistant.series import (
+    CANNOT_COUNT,
+    CANNOT_SPLIT,
+    GUESTS_SPLIT,
+    NO_UNDO,
+    NOT_COPIED,
+    Risks,
+    Scope,
+    can_end,
+    change_body,
+    part_of,
+    show_part,
+    split_at,
+    split_result,
+    times_after,
+    warnings,
+)
 from assistant.telegram import Button
 from assistant.toolkit import (
     FOR_APPROVAL,
@@ -54,15 +71,18 @@ WHICH = (
     "saved. Unless they already said it, use ask_choice with: only this event, this and following "
     "events, all events. Then give scope."
 )
-NOT_YET = (
-    "You can't change or delete more than one event of a series yet, only this one. Nothing was "
-    "saved. Suggest Google Calendar for the rest."
-)
 WHOLE_SERIES = (
-    "This id is the whole series, not one event of it. Nothing was saved. Find the event's own id "
-    "with list_events."
+    "This id is the whole series, which only fits the scope all. Nothing was saved. For one event, "
+    "or for it and the following ones, find that event's own id with list_events."
 )
 ONLY_THIS_ONE = "Only this one. The other events of the series stay as they are."
+CHANGED_ALL = "Tell them in a few words that past events changed too, and that there is no undo."
+DONT_REPEAT = "Don't repeat this call. Tell them exactly this."
+WHOLE = {
+    "this": "this event",
+    "following": "this and the following events",
+    "all": "all events of this series",
+}
 LABELS = {"summary": "Title", "location": "Place", "description": "Description"}
 RECORD_SECONDS = 5  # A slow store must not hold up a run that is being stopped.
 
@@ -137,7 +157,9 @@ class CreateEvent(Input):
 class DeleteEvent(ReadEvent):
     version: str = Field(description="The version from read_event.")
     scope: Literal["this", "following", "all"] | None = Field(
-        None, description="Only for a repeating event, and required there."
+        None,
+        description="Only for a repeating event, and required there. following is this event and "
+        "those after it.",
     )
 
 
@@ -191,15 +213,20 @@ async def _find(calendars: Calendars, args: ReadEvent) -> tuple[Event, Event | N
     return event, series
 
 
-async def _find_to_write(calendars: Calendars, args: DeleteEvent) -> Event:
-    """Only if it may be changed, is still as Claude read it, and `scope` fits it."""
+async def _find_to_write(calendars: Calendars, args: DeleteEvent) -> tuple[Event, Event]:
+    """Only if it may be changed, is still as Claude read it, and `scope` fits it.
+
+    The second is its series, or the event itself if it isn't an occurrence.
+    """
     event, series = await _find(calendars, args)
-    if why_not := why_read_only(without_ids(event, calendars.ids)):
+    if why_not := calendars.why_read_only(event, series or event):
         raise ToolError(f"{why_not} Nothing was saved.")
     if version(event, series) != args.version:
         raise ToolError(READ_AGAIN)
     _check_scope(event, args.scope)
-    return event
+    if event.series_id and series is None:
+        raise ToolError(GONE)
+    return event, series or event
 
 
 async def _create_event(args: CreateEvent, ctx: ToolContext) -> ToolOutcome:
@@ -225,25 +252,27 @@ async def _change_event(args: ChangeEvent, ctx: ToolContext) -> ToolOutcome:
     body: dict[str, Any] = {name: text for name, text in fields.items() if text is not None}
     if not (body or args.start or args.end):
         raise ToolError("Nothing to change was given.")
-    event = await _find_to_write(calendars, args)
+    event, series = await _find_to_write(calendars, args)
+    start, end = _parse(args.start, zone), _parse(args.end, zone)
+    scope = part_of(event, series, args.scope or "this")
+    if scope != "this":
+        return await _change_series(ctx, args, scope, event, series, body, start, end)
     after = event
-    if args.start or args.end:
+    if start or end:
         try:
-            times = new_times(event, _parse(args.start, zone), _parse(args.end, zone))
+            times = new_times(event, start, end)
         except ValueError as error:
             raise ToolError(str(error)) from None
         changed = to_google_times(*times, event.zone or zone.key)
-        body |= changed if args.start else {"end": changed["end"]}
+        body |= changed if start else {"end": changed["end"]}
         after = replace(event, start=times[0], end=times[1])
     if event.has_guests:
-        shown = {"summary": event.title, "location": event.place, "description": event.description}
-        lines = [f"{event.title}, {show_when(event, zone)}"]
-        lines += [f'{LABELS[n]}: "{shown[n]}" -> "{body[n]}"' for n in LABELS if n in body]
-        if after is not event:
-            lines.append(f"Time: {show_when(event, zone)} -> {show_when(after, zone)}")
-        name = await calendars.name(event.calendar_id)
-        text = "\n".join([f"Change this event in {name}?", *lines])
-        await _ask(ctx, args, event, "change", text, body)
+        lines = [
+            f"{event.title}, {show_when(event, zone)}",
+            *_changes(event, event, after, body, zone),
+        ]
+        risks = Risks(guests=event.guests, more_guests=event.more_guests)
+        await _ask(ctx, args, "change", scope, event, series, lines, body, risks)
         return ToolOutcome(
             "Not saved yet. The user now has the old and new values, and who will be emailed, with "
             "Confirm and Cancel buttons."
@@ -251,48 +280,121 @@ async def _change_event(args: ChangeEvent, ctx: ToolContext) -> ToolOutcome:
     return await _save(ctx, "Changed", event.title, calendars.patch(event, body))
 
 
+async def _change_series(
+    ctx: ToolContext,
+    args: ChangeEvent,
+    scope: Scope,
+    event: Event,
+    series: Event,
+    texts: dict[str, str],
+    start: datetime | date | None,
+    end: datetime | date | None,
+) -> ToolOutcome:
+    """This and the following events, or all."""
+    calendars, zone, splits = _calendars(ctx), ctx.owner.time_zone, scope == "following"
+    if splits and series.has_guests:
+        raise ToolError(f"{GUESTS_SPLIT} Nothing was saved.")
+    used = await calendars.dates_before(event, series) if splits else 0
+    if used is None:
+        raise ToolError(f"{CANNOT_COUNT} Nothing was saved.")
+    try:
+        body = change_body(event, series, scope, texts, start, end, zone, used)
+    except ValueError as error:
+        raise ToolError(f"{error} Nothing was saved.") from None
+    risks = await calendars.risks(event, series, scope, body)
+    if splits and risks.tell:
+        raise ToolError(f"{GUESTS_SPLIT} Nothing was saved.")
+    if risks.need_a_tap:
+        before, after = times_after(event, series, scope, body, zone)
+        shown = {name: body.get(name, "") for name in texts}
+        lines = [show_part(series, event, scope, zone)]
+        lines += _changes(series, before, after, shown, zone)
+        lines += warnings(risks, zone)
+        lines.append(NOT_COPIED if splits else NO_UNDO)
+        await _ask(ctx, args, "change", scope, event, series, lines, body, risks)
+        return ToolOutcome(
+            "Not saved yet. The user now has the old and new values, and what can be lost or who "
+            "will be emailed, with Confirm and Cancel buttons."
+        )
+    # Without the version, so that the same call after a failure can't make a second new series.
+    key = _json([ctx.run_id, args.model_dump(exclude={"version"})])
+    writing = calendars.save_scope(event, series, scope, body, False, key)
+    day = split_at(event, zone)[:10] if splits else ""
+    note = f"Tell them: {NOT_COPIED}" if splits else CHANGED_ALL
+    return await _save(ctx, "Changed", series.title, writing, note, day)
+
+
+def _changes(
+    old: Event, before: Event, after: Event, body: dict[str, Any], zone: ZoneInfo
+) -> list[str]:
+    """The old and new values. `before` and `after` hold the times."""
+    shown = {"summary": old.title, "location": old.place, "description": old.description}
+    lines = [f'{LABELS[n]}: "{shown[n]}" -> "{body[n]}"' for n in LABELS if n in body]
+    if (before.start, before.end) != (after.start, after.end):
+        lines.append(f"Time: {show_when(before, zone)} -> {show_when(after, zone)}")
+    return lines
+
+
 async def _delete_event(args: DeleteEvent, ctx: ToolContext) -> ToolOutcome:
-    calendars = _calendars(ctx)
-    event = await _find_to_write(calendars, args)
-    name = await calendars.name(event.calendar_id)
-    when = show_when(event, ctx.owner.time_zone)
-    text = f"Delete this event from {name}?\n{event.title}, {when}"
-    await _ask(ctx, args, event, "delete", text, {})
+    calendars, zone = _calendars(ctx), ctx.owner.time_zone
+    event, series = await _find_to_write(calendars, args)
+    scope = part_of(event, series, args.scope or "this")
+    if scope == "this":
+        lines = [f"{event.title}, {show_when(event, zone)}"]
+        risks = Risks(guests=event.guests, more_guests=event.more_guests)
+    else:
+        if scope == "following" and not can_end(series.rule):
+            raise ToolError(f"{CANNOT_SPLIT} Nothing was saved.")
+        lines = [show_part(series, event, scope, zone)]
+        lines += [NO_UNDO] if scope == "all" else []
+        risks = await calendars.risks(event, series, scope, {})
+    await _ask(ctx, args, "delete", scope, event, series, lines, {}, risks)
     return ToolOutcome("Not deleted yet. The user now has the event with Delete and Keep buttons.")
 
 
 async def _ask(
     ctx: ToolContext,
     args: DeleteEvent,
-    event: Event,
     action: Literal["change", "delete"],
-    text: str,
+    scope: Scope,
+    event: Event,
+    series: Event,
+    lines: list[str],
     body: dict[str, Any],
+    risks: Risks,
 ) -> None:
     """Send the question. The app does the rest after a tap, without Claude."""
+    calendars = _calendars(ctx)
+    several = scope != "this"
     request = PendingEvent(
         id=uuid4().hex,
         action=action,
-        scope=args.scope or "this",
+        scope=scope,
         calendar_id=event.calendar_id,
         event_id=event.id,
         version=args.version,
-        title=event.title,
+        title=(series if several else event).title,
         body=body,
-        tell=event.has_guests,
+        tell=risks.tell,
         expires_at=ctx.buttons_expire(),
+        series_id=series.id if several else "",
+        split=split_at(event, ctx.owner.time_zone) if scope == "following" else "",
+        risks=risks.mark if several else "",
     )
     await ctx.store.save_event_request(request)
-    lines = [text]
-    if event.series_id:
+    name = await calendars.name(event.calendar_id)
+    asked = f"Delete {WHOLE[scope]} from" if action == "delete" else f"Change {WHOLE[scope]} in"
+    lines = [f"{asked} {name}?", *lines]
+    if event.series_id and not several:
         lines.append(ONLY_THIS_ONE)
-    if event.has_guests:
-        lines.append(_who_is_emailed(without_ids(event, _calendars(ctx).ids)))
+    if risks.tell:
+        emailed = replace(event, guests=risks.guests, more_guests=risks.more_guests)
+        lines.append(_who_is_emailed(without_ids(emailed, calendars.ids)))
     yes, no = request.labels
     buttons = [Button(yes, f"{yes.lower()}:{request.id}"), Button(no, f"keep:{request.id}")]
     await ctx.telegram.send("\n".join(lines), [buttons])
     what = "deleting" if action == "delete" else "a change to"
-    await _record(ctx, f"{FOR_APPROVAL}{what} the event {event.title}.")
+    await _record(ctx, f"{FOR_APPROVAL}{what} the event {request.title}.")
 
 
 def _who_is_emailed(event: Event) -> str:
@@ -304,15 +406,13 @@ def _who_is_emailed(event: Event) -> str:
 
 
 def _check_scope(event: Event, scope: str | None) -> None:
-    """Refuse unless the change is to this one event."""
+    """Refuse if it isn't clear how much of a series is meant, or from which event on."""
     if not (event.series_id or event.rule):
         if scope in ("following", "all"):
             raise ToolError("This event doesn't repeat, so leave out scope. Nothing was saved.")
     elif scope is None:
         raise ToolError(WHICH)
-    elif scope != "this":
-        raise ToolError(NOT_YET)
-    elif event.rule:
+    elif event.rule and scope != "all":
         raise ToolError(WHOLE_SERIES)
 
 
@@ -328,9 +428,14 @@ async def _save(
     ctx: ToolContext,
     verb: Literal["Created", "Changed"],
     title: str,
-    writing: Awaitable[tuple[Saved, Event | None]],
+    writing: Awaitable[tuple[SavedPart, Event | None]],
+    note: str = "",
+    split: str = "",
 ) -> ToolOutcome:
-    """Wait for the write, and record what is known about it even if the run is stopped."""
+    """Wait for the write, and record what is known about it even if the run is stopped.
+
+    `note` is for Claude if it was saved. `split` is the day from which a series is split.
+    """
     what = f"The {'new event' if verb == 'Created' else 'change to the event'} {title}"
     try:
         saved, event = await writing
@@ -338,12 +443,15 @@ async def _save(
             when = show_when(event, ctx.owner.time_zone)
             kind, first = ("repeating event", "first ") if event.rule else ("event", "")
             await _record(ctx, f"{verb} the {kind} {event.title}, {first}{when}.")
+        elif split and saved != "changed_since":
+            await _record(ctx, split_result(title, split, saved))
         elif saved == "unknown":
             await _record(ctx, f"{what}: I couldn't confirm whether it was saved. Please check.")
     except asyncio.CancelledError:
         with suppress(TimeoutError):
             async with asyncio.timeout(RECORD_SECONDS):
-                await _record(ctx, f"{what} may have been saved. Please check the calendar.")
+                both = f" The old and new series may both be there from {split}." if split else ""
+                await _record(ctx, f"{what} may have been saved.{both} Please check the calendar.")
         raise
     except CalendarError:
         raise
@@ -355,9 +463,11 @@ async def _save(
         ) from None
     if event is not None:
         described = _describe(event, _calendars(ctx).ids, ctx.owner.time_zone)
-        return ToolOutcome(f"Saved. {_json(described)}")
+        return ToolOutcome(f"Saved. {_json(described)}" + (f"\n{note}" if note else ""))
     if saved == "changed_since":
         raise ToolError(READ_AGAIN)
+    if split:
+        raise ToolError(f"{split_result(title, split, saved)} {DONT_REPEAT}")
     raise ToolError(
         "I couldn't confirm whether this was saved. Don't repeat it. Look with list_events, and "
         "tell them if it is still unclear."
@@ -429,10 +539,12 @@ TOOLS: list[Tool] = [
     ),
     Tool(
         "change_event",
-        "Change one event's title, time, place or description. Read it with read_event first. "
-        "Fields left out stay as they are. It is saved at once, so ask first if the event, day or "
-        "time is unclear. If the event has guests, the user gets Confirm and Cancel buttons "
-        "instead, because Google emails the guests. Only a result that starts with Saved means "
+        "Change the title, time, place or description of an event, or of a part of a series. Read "
+        "it with read_event first. Fields left out stay as they are. With scope following or all, "
+        "start and end are the new ones of this event, and the others move by as much. It is saved "
+        "at once, so ask first if the event, day or time is unclear. If it has guests, or other "
+        "events of the series could lose something, the user gets Confirm and Cancel buttons "
+        "instead. Only a result that starts with Saved means "
         "that it was saved. You can't change guests, how often an event repeats, or which "
         "calendar it is in, and undo doesn't cover events.",
         ChangeEvent,
@@ -441,9 +553,10 @@ TOOLS: list[Tool] = [
     ),
     Tool(
         "delete_event",
-        "Propose to delete an event. Read it with read_event first. The user gets Delete and Keep "
-        "buttons, with who will be emailed if it has guests, and it is deleted only if they tap "
-        "Delete. So don't ask first, unless it is unclear which event they mean.",
+        "Propose to delete an event, or a part of a series. Read it with read_event first. The "
+        "user gets Delete and Keep buttons, with who will be emailed if it has guests, and it is "
+        "deleted only if they tap Delete. So don't ask first, unless it is unclear which event "
+        "they mean.",
         DeleteEvent,
         "write",
         _delete_event,

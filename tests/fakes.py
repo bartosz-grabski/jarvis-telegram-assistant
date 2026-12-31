@@ -1,8 +1,9 @@
 """Stand-ins for the Google services, shared by the tests. They never use the network."""
 
+import itertools
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from io import BytesIO
@@ -421,7 +422,13 @@ class FakeCalendarRequest:
 
 
 class FakeCalendar:
-    """Daily and weekly series only. A moved series gives its occurrences new IDs, as Google does.
+    """Google Calendar, with series that repeat every day, week or month.
+
+    As seen on the real service, a moved series gives its occurrences new IDs, and an old ID reads
+    as cancelled. Occurrences changed or cancelled by hand then go back to the series, and those
+    after its new end are gone. Assumed: a cancelled one also comes back, an ID after the new end
+    reads as cancelled too, and a series that keeps its start keeps what was changed by hand.
+    `lists_old` also lists old IDs as cancelled when cancelled ones are asked for.
 
     `zone` is the calendars' own. Events given at the start belong to every calendar.
     `calendar_error` holds a status that every call for that calendar gets, and `errors` are raised
@@ -458,6 +465,8 @@ class FakeCalendar:
         self.before: dict[str, list[Exception | Callable[[], Any]]] = {}
         self.after: dict[str, list[Exception | Callable[[], Any]]] = {}
         self._calendar_of: dict[str, str] = {}
+        self.old: dict[str, dict] = {}  # occurrences that their series no longer has
+        self.lists_old = False
 
     # For tests
 
@@ -471,9 +480,7 @@ class FakeCalendar:
 
     def cancel(self, occurrence_id: str) -> None:
         """Google promises only these fields for a cancelled occurrence."""
-        event = self._find(occurrence_id)
-        kept = {k: event[k] for k in ("id", "recurringEventId", "originalStartTime")}
-        self.moved[occurrence_id] = kept | {"status": "cancelled", "etag": "1"}
+        self.moved[occurrence_id] = _cancelled(self._find(occurrence_id))
 
     # The API
 
@@ -534,7 +541,7 @@ class FakeCalendar:
         def insert(_: dict) -> dict:
             if body["id"] in self.events_by_id:
                 raise http_error(409)
-            self.events_by_id[body["id"]] = {**body, "status": "confirmed"}
+            self.events_by_id[body["id"]] = {"status": "confirmed", **body}
             self._calendar_of[body["id"]] = calendarId
             return self._saved("insert", sendUpdates, self.events_by_id[body["id"]])
 
@@ -550,10 +557,22 @@ class FakeCalendar:
             for key in ("start", "end"):
                 if {"date", "dateTime"} <= event.get(key, {}).keys():
                     raise http_error(400)
-            (self.events_by_id if eventId in self.events_by_id else self.moved)[eventId] = event
+            if eventId in self.events_by_id:
+                self._change_series(eventId, event)
+            else:
+                self.moved[eventId] = event
             return self._saved("patch", sendUpdates, event)
 
         return self._request("patch", calendarId, patch)
+
+    def _change_series(self, id: str, event: dict) -> None:
+        before = {occurrence["id"]: occurrence for occurrence in self._occurrences(id)}
+        moves = event.get("start") != self.events_by_id[id].get("start")
+        self.events_by_id[id] = event
+        if moves:
+            self.moved = {k: v for k, v in self.moved.items() if v["recurringEventId"] != id}
+        now = {occurrence["id"] for occurrence in self._occurrences(id)}
+        self.old |= {k: _cancelled(v) for k, v in before.items() if k not in now}
 
     def delete(self, *, calendarId: str, eventId: str, sendUpdates: str) -> FakeCalendarRequest:
         def delete(headers: dict) -> str:
@@ -576,6 +595,8 @@ class FakeCalendar:
         if "recurrence" not in self._in(calendar, id):
             raise http_error(400)
         found = [e for e in self._occurrences(id) if showDeleted or e["status"] != "cancelled"]
+        if showDeleted and self.lists_old:
+            found += [e for e in self.old.values() if e["recurringEventId"] == id]
         return self._page(self._with_cancelled(found), **page)
 
     def _with_cancelled(self, occurrences: list[dict]) -> list[dict]:
@@ -633,6 +654,8 @@ class FakeCalendar:
         for occurrence in self._occurrences(id.partition("_")[0]):
             if occurrence["id"] == id:
                 return occurrence
+        if id in self.old:
+            return self.old[id]
         raise http_error(404)
 
     def _occurrences(self, id: str) -> list[dict]:
@@ -641,24 +664,61 @@ class FakeCalendar:
             return []
         rule = dict(p.split("=") for p in series["recurrence"][0].removeprefix("RRULE:").split(";"))
         zone = series["start"].get("timeZone", "UTC")
-        first, last = (
-            datetime.fromisoformat(series[key]["dateTime"]).astimezone(ZoneInfo(zone))
-            for key in ("start", "end")
-        )
-        step = {"DAILY": timedelta(days=1), "WEEKLY": timedelta(weeks=1)}[rule["FREQ"]]
+        first, last = (_clock(series[key], zone) for key in ("start", "end"))
         found = []
-        for number in range(int(rule.get("COUNT", 52))):
-            start = first + number * step
-            stamp = f"{start.astimezone(UTC):%Y%m%dT%H%M%SZ}"
-            if stamp > rule.get("UNTIL", "9"):
+        for day in _days(first, rule):
+            start = datetime.combine(day, first.time(), first.tzinfo)
+            at = _on_the_clock(start, series["start"], zone)
+            end = _on_the_clock(start + (last - first), series["start"], zone)
+            stamp = f"{start:%Y%m%d}"
+            if "dateTime" in at:
+                stamp = f"{start.astimezone(UTC):%Y%m%dT%H%M%SZ}"
+            if stamp > rule.get("UNTIL", "9") or len(found) == int(rule.get("COUNT", 52)):
                 break
-            at = {"dateTime": start.isoformat(), "timeZone": zone}
-            end = {"dateTime": (last + number * step).isoformat(), "timeZone": zone}
             occurrence = {k: v for k, v in series.items() if k != "recurrence"}
             occurrence |= {"id": f"{id}_{stamp}", "status": "confirmed", "etag": "0"}
             occurrence |= {"start": at, "end": end, "recurringEventId": id, "originalStartTime": at}
             found.append(self.moved.get(occurrence["id"], occurrence))
         return found
+
+
+def _clock(value: dict, zone: str) -> datetime:
+    if "date" in value:
+        return datetime.fromisoformat(value["date"])
+    return datetime.fromisoformat(value["dateTime"]).astimezone(ZoneInfo(zone))
+
+
+def _on_the_clock(moment: datetime, like: dict, zone: str) -> dict:
+    if "date" in like:
+        return {"date": f"{moment:%Y-%m-%d}"}
+    return {"dateTime": moment.isoformat(), "timeZone": zone}
+
+
+def _days(first: datetime, rule: dict[str, str]) -> Iterator[date]:
+    """The days that a rule gives, without an end."""
+    every, start = int(rule.get("INTERVAL", 1)), first.date()
+    names = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+    weekdays = [names.index(name) for name in rule["BYDAY"].split(",")] if "BYDAY" in rule else []
+    monday = start - timedelta(days=start.weekday())
+    for number in itertools.count():
+        day = start + timedelta(days=number)
+        match rule["FREQ"]:
+            case "DAILY":
+                fits = number % every == 0 and (not weekdays or day.weekday() in weekdays)
+            case "WEEKLY":
+                on = day.weekday() in (weekdays or [start.weekday()])
+                fits = on and (day - monday).days // 7 % every == 0
+            case "MONTHLY":
+                fits = day.day == int(rule.get("BYMONTHDAY", start.day))
+            case _:
+                raise ValueError(rule["FREQ"])
+        if fits:
+            yield day
+
+
+def _cancelled(occurrence: dict) -> dict:
+    kept = {k: occurrence[k] for k in ("id", "recurringEventId", "originalStartTime")}
+    return kept | {"status": "cancelled", "etag": "1"}
 
 
 def _next(planned: dict[str, list[Exception | Callable[[], Any]]], name: str) -> None:

@@ -84,9 +84,9 @@ def test_everything_is_answered_and_nothing_is_left_behind():
         "yes",
         "yes",
         "refused with status 409",
-        "not listed under its old ID; the old ID gives status 404",
+        "not listed under its old ID; the old ID gives status cancelled",
         "it went back to the series' time",
-        "it is gone (status 404)",
+        "it is gone (status cancelled)",
     ]
 
 

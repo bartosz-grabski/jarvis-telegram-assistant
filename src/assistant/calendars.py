@@ -20,10 +20,14 @@ from assistant.config import Limits
 from assistant.drive import call_google
 from assistant.events import (
     Event,
+    count_of,
     days_of,
+    end_before,
     from_google,
     has_values,
     midnight,
+    original_start,
+    same_rule,
     show_when,
     starts_at,
     version,
@@ -31,6 +35,14 @@ from assistant.events import (
     without_ids,
 )
 from assistant.models import PendingEvent
+from assistant.series import (
+    GUESTS_SPLIT,
+    Risks,
+    Scope,
+    changed_alone,
+    is_planned,
+    split_result,
+)
 
 WAITS = (1, 2)  # seconds before the second and the third try
 TOO_FAST = (b'"rateLimitExceeded"', b'"userRateLimitExceeded"')
@@ -52,6 +64,10 @@ logger = logging.getLogger(__name__)
 # changed_since: nothing was saved, because the event is no longer as it was read.
 # unknown: it may have been saved, and that couldn't be checked.
 type Saved = Literal["saved", "as_wanted", "changed_since", "unknown"]
+# Of a split. both: the new series was made, but the old one wasn't ended. maybe_both: it was made,
+# and whether the old one ended isn't known. unknown: the old one is unchanged, and it isn't known
+# whether the new one was made.
+type SavedPart = Saved | Literal["both", "maybe_both"]
 # What the event shows after a failed try. None: it is still as it was before.
 type Seen = tuple[Saved, Event | None] | None
 # Is given whether an earlier write may have been saved, and then changed by someone else.
@@ -150,24 +166,31 @@ class Calendars:
         return name
 
     async def occurrences(
-        self, series: Event, since: datetime, cancelled: bool = False
+        self,
+        series: Event,
+        since: datetime | None,
+        cancelled: bool = False,
+        before: datetime | None = None,
     ) -> tuple[list[Event], bool]:
-        """Those that end after `since`, in order of start, and whether some were left out.
+        """Those that end after `since` and start before `before`, in order of start.
+
+        Also says whether some were left out.
 
         At most `calendar_events` of them, because a series may have no end. Google promises no
         order, so those left out aren't always the last. A deleted series gives an empty list.
         """
         id = self.require(series.calendar_id)
         limit = self._limits.calendar_events
+        limits = {"timeMin": since, "timeMax": before}
         found: list[Event] = []
         token = None
         while len(found) <= limit:
             request = self._service.events().instances(
                 calendarId=id,
                 eventId=series.id,
-                timeMin=since.isoformat(),
                 showDeleted=cancelled,
                 pageToken=token,
+                **{name: at.isoformat() for name, at in limits.items() if at},
             )
             page = await self._call_for_event(id, request)
             if page is None:
@@ -180,17 +203,89 @@ class Calendars:
                 break
         return sorted(found, key=self._order)[:limit], len(found) > limit
 
+    async def at_risk(self, series: Event, since: datetime | None) -> tuple[list[Event], bool]:
+        """Occurrences cancelled or changed one by one, and whether there may be more.
+
+        With `since`, only those that were planned for then or later.
+        """
+        planned, cut_off = await self._planned(series, since)
+        found = [
+            event
+            for event in planned
+            if (since is None or self._moment(event) >= since)
+            and changed_alone(event, series, self._zone)
+        ]
+        return found, cut_off
+
+    async def dates_before(self, event: Event, series: Event) -> int | None:
+        """How many dates of a series that ends after a number come before `event`.
+
+        Cancelled ones too, because Google counts them. 0 if the series has no such number, and
+        None if they can't be counted.
+        """
+        count = count_of(series.rule)
+        if count is None:
+            return 0
+        since = self._moment(event)
+        planned, cut_off = await self._planned(series, since)
+        if cut_off or len(planned) != count:
+            return None
+        return sum(self._moment(other) < since for other in planned)
+
+    async def _planned(self, series: Event, since: datetime | None) -> tuple[list[Event], bool]:
+        """Every occurrence, also cancelled ones, and whether some may be missing.
+
+        Two lists, so that a long past doesn't use up the limit for what comes after `since`. One
+        moved by hand can be in the other list, so which part it belongs to is told by its original
+        start.
+        """
+        if since is None:
+            found, cut_off = await self.occurrences(series, None, cancelled=True)
+        else:
+            # A day earlier, because an all-day event is on another moment in another zone.
+            later, late_cut = await self.occurrences(series, since - timedelta(days=1), True)
+            earlier, early_cut = await self.occurrences(series, None, True, before=since)
+            found = list({event.id: event for event in earlier + later}.values())
+            cut_off = late_cut or early_cut
+        return [event for event in found if is_planned(event, series)], cut_off
+
+    def _moment(self, event: Event) -> datetime:
+        start = original_start(event)
+        return start if isinstance(start, datetime) else midnight(start, self._zone)
+
+    async def risks(self, event: Event, series: Event, scope: Scope, body: dict) -> Risks:
+        """Of a change or deletion of more than one event. An empty `body` deletes."""
+        splits = scope == "following"
+        changed, cut_off = await self.at_risk(series, self._moment(event) if splits else None)
+        with_guests = [event, series, *changed]
+        guests = dict.fromkeys(guest for each in with_guests for guest in each.guests)
+        # A new text alone leaves them as they are, and so does a deletion.
+        loses = bool(body) and (splits or bool(body.keys() & {"start", "end"}))
+        return Risks(
+            changed=tuple(changed) if loses else (),
+            cut_off=loses and cut_off,
+            extras=bool(body) and splits and any(e.has_extras for e in with_guests),
+            guests=tuple(guests),
+            more_guests=any(each.more_guests for each in with_guests),
+        )
+
     # Writing. These raise an error only if nothing was saved: Google said no, or that there were
     # too many requests. After a server error or no answer, the result is unknown unless the event
     # shows what happened.
 
-    async def create(self, key: str, body: dict) -> tuple[Saved, Event | None]:
-        """In the first calendar. A `key` makes a second event only if its first was deleted."""
+    async def create(
+        self, key: str, body: dict, calendar_id: str = ""
+    ) -> tuple[Saved, Event | None]:
+        """In the first calendar, unless another is given.
+
+        A `key` makes a second event only if its first was deleted.
+        """
         if not self._ids:
             raise CalendarClosed(NOT_SET_UP)
-        saved, event = await self._insert(hashlib.sha256(key.encode()).hexdigest()[:32], body)
+        id = self.require(calendar_id or self._ids[0])
+        saved, event = await self._insert(id, _id_for(key), body)
         if saved == "changed_since":  # Google never gives a deleted event's ID to a new one.
-            return await self._insert(uuid4().hex, body)
+            return await self._insert(id, uuid4().hex, body)
         return saved, event
 
     async def patch(
@@ -240,30 +335,53 @@ class Calendars:
         saved, _ = await self._write(id, request, look)
         return saved
 
+    async def save_scope(
+        self, event: Event, series: Event, scope: Scope, body: dict, tell: bool, key: str
+    ) -> tuple[SavedPart, Event | None]:
+        """Change this and the following events, or all. `body` is from `change_body`.
+
+        `key` is for the new series of a split, so that trying again can't make a second one. The
+        event is None unless the whole change is known to be there.
+        """
+        if scope == "all":
+            return await self.patch(series, body, tell)
+        saved, new = await self.create(key, body, series.calendar_id)
+        if new is None:
+            return "unknown", None  # The old series must stay, or events could be lost.
+        # From here on something is saved, so nothing may be raised.
+        try:
+            ended = await self.delete_scope(event, series, "following", False)
+        except Exception as error:
+            logger.warning("An old series was not ended: %s", type(error).__name__)
+            return "both", None
+        if ended == "changed_since":
+            try:
+                gone = await self.find(series.calendar_id, series.id) is None
+            except Exception as error:
+                logger.warning("An old series was not checked: %s", type(error).__name__)
+                return "maybe_both", None
+            return (saved, new) if gone else ("both", None)
+        return ("maybe_both", None) if ended == "unknown" else (saved, new)
+
+    async def delete_scope(self, event: Event, series: Event, scope: Scope, tell: bool) -> Saved:
+        """Delete all events, or end the series before `event`."""
+        if scope == "all":
+            return await self.delete(series, tell)
+        rule = list(end_before(series.rule, original_start(event)))
+        saved, _ = await self.patch(series, {"recurrence": rule}, tell)
+        return saved
+
     # After a tap. These give the message for the user, which never says more than is known.
 
     async def carry_out(self, request: PendingEvent) -> str:
         """Do it if the event is still as it was shown. Raises TryAgain if nothing was sent."""
         nothing = f"Nothing was {_verb(request)}."
-        if request.scope != "this":
-            return f"I can change or delete only one event of a series at a time. {nothing}"
+        checked = await self._check(request, nothing)
+        if isinstance(checked, str):
+            return checked
+        event, series = checked
         try:
-            event, series = await self.find_with_series(request.calendar_id, request.event_id)
-        except CalendarClosed as error:
-            return f"{error} {nothing}"
-        except Exception as error:
-            logger.warning("Button %s: no event was read: %s", request.id, type(error).__name__)
-            raise TryAgain(f"I couldn't read the event in Google Calendar. {nothing}") from None
-        if event is None:
-            if request.action == "delete":
-                return f"{request.title} was already gone from the calendar."
-            return f"{request.title} is no longer in the calendar. {nothing}"
-        if why_not := why_read_only(without_ids(event, self._ids)):
-            return f"{why_not} {nothing}"
-        if version(event, series) != request.version:
-            return _changed_since(request, nothing)
-        try:
-            saved, now = await self._carry_out(request, event)
+            saved, now = await self._carry_out(request, event, series)
         except CalendarClosed as error:
             return f"{error} {nothing}"
         except HttpError as error:
@@ -272,43 +390,109 @@ class Calendars:
                 why = "Google Calendar is getting too many requests."
                 raise TryAgain(f"{why} {nothing}") from None
             return f"Google Calendar refused it. {nothing}"
-        if saved == "changed_since":
-            return _changed_since(request, nothing)
-        if saved == "unknown":
-            return unconfirmed(request)
-        if saved == "as_wanted":
-            return _as_wanted(request)
-        shown = now or event
+        if saved != "saved":
+            return _not_simply_saved(request, saved, nothing)
         # Not that they were emailed, because Google doesn't say.
         told = " I asked Google to email the guests." if request.tell else ""
-        return f"{_verb(request).capitalize()} {shown.title}, {show_when(shown, self._zone)}.{told}"
+        done = _verb(request).capitalize()
+        if request.scope == "this":
+            shown = now or event
+            return f"{done} {shown.title}, {show_when(shown, self._zone)}.{told}"
+        rest = " The events before stay as they were." if request.scope == "following" else ""
+        return f"{done} {_part(request)}.{rest}{told}"
 
-    async def _carry_out(self, request: PendingEvent, event: Event) -> tuple[Saved, Event | None]:
-        """`event` was just read, so its etag is the one that Google compares."""
+    async def _check(self, request: PendingEvent, nothing: str) -> tuple[Event, Event] | str:
+        """The event and its series, or itself, just read. A text if it can't be done any more."""
+        risks = Risks()
+        try:
+            event, series = await self.find_with_series(request.calendar_id, request.event_id)
+            # An occurrence that was cancelled doesn't mean that its series is gone.
+            left = event or await self._series_of(request)
+            series = series or event
+            if event and request.scope != "this" and _version(event, series) == request.version:
+                risks = await self.risks(event, series, request.scope, request.body)
+        except CalendarClosed as error:
+            return f"{error} {nothing}"
+        except Exception as error:
+            logger.warning("Button %s: no event was read: %s", request.id, type(error).__name__)
+            raise TryAgain(f"I couldn't read the event in Google Calendar. {nothing}") from None
+        if left is None:
+            if request.action == "delete":
+                return f"{_what(request)} was already gone from the calendar."
+            return f"{_what(request)} is no longer in the calendar. {nothing}"
+        if event is None:
+            return _changed_since(request, nothing)
+        if why_not := self.why_read_only(event, series):
+            return f"{why_not} {nothing}"
+        if _version(event, series) != request.version:
+            return _changed_since(request, nothing)
+        if request.scope == "following" and request.action == "change" and risks.tell:
+            return f"{GUESTS_SPLIT} {nothing}"
+        if request.scope != "this" and risks.mark != request.risks:
+            return _changed_since(request, nothing)
+        return event, series
+
+    def why_read_only(self, event: Event, series: Event) -> str:
+        """Empty if Jarvis may change both. Fit to show the user."""
+        shown = (without_ids(each, self._ids) for each in (event, series))
+        return next(filter(None, map(why_read_only, shown)), "")
+
+    async def _series_of(self, request: PendingEvent) -> Event | None:
+        if not request.series_id:
+            return None
+        return await self.find(request.calendar_id, request.series_id)
+
+    async def _carry_out(
+        self, request: PendingEvent, event: Event, series: Event
+    ) -> tuple[SavedPart, Event | None]:
+        """Both were just read, so their etags are the ones that Google compares."""
+        if request.scope != "this":
+            if request.action == "delete":
+                return await self.delete_scope(event, series, request.scope, request.tell), None
+            return await self.save_scope(
+                event, series, request.scope, request.body, request.tell, request.id
+            )
         if request.action == "delete":
             return await self.delete(event, request.tell), None
         return await self.patch(event, request.body, request.tell)
 
     async def outcome(self, request: PendingEvent) -> str:
-        """What the event shows about a tap that was cut off."""
+        """What the calendar shows about a tap that was cut off."""
         try:
-            event, series = await self.find_with_series(request.calendar_id, request.event_id)
-            if event and version(event, series) == request.version:
-                return f"{request.title} was not {_verb(request)}."
-            if request.action == "delete":
-                done = event is None
-            else:
-                done = event is not None and has_values(event, request.body)
+            found = await self._look_after(request)
         except Exception as error:
             logger.warning("Button %s was not checked: %s", request.id, type(error).__name__)
-            done = False
-        if not done:
-            return unconfirmed(request)
-        return _as_wanted(request)
+            found = "unknown"
+        if found == "unchanged":
+            return f"{_what(request)} was not {_verb(request)}."
+        if found == "both":
+            return split_result(request.title, _day(request), "both")
+        return _as_wanted(request) if found == "done" else unconfirmed(request)
 
-    async def _insert(self, event_id: str, body: dict) -> tuple[Saved, Event | None]:
-        """`changed_since` means that the ID belongs to a deleted event."""
-        id = self._ids[0]
+    async def _look_after(
+        self, request: PendingEvent
+    ) -> Literal["unchanged", "done", "both", "unknown"]:
+        event, series = await self.find_with_series(request.calendar_id, request.event_id)
+        unchanged = event is not None and version(event, series) == request.version
+        if _is_split(request):
+            new = await self.find(request.calendar_id, _id_for(request.id))
+            if new is None:
+                return "unchanged" if unchanged else "unknown"
+            old = await self._series_of(request)
+            return "done" if old is None or _has_ended(old, request.split) else "both"
+        if unchanged:
+            return "unchanged"
+        if request.scope != "this":
+            event = await self._series_of(request)
+        if request.action == "delete":
+            ended = event and request.scope == "following" and _has_ended(event, request.split)
+            done = event is None or ended
+        else:
+            done = event is not None and has_values(event, request.body)
+        return "done" if done else "unknown"
+
+    async def _insert(self, id: str, event_id: str, body: dict) -> tuple[Saved, Event | None]:
+        """`changed_since` means that the ID belongs to a deleted event. `id` is the calendar."""
 
         def request() -> Any:
             return self._service.events().insert(
@@ -452,16 +636,66 @@ class Calendars:
 
 def unconfirmed(request: PendingEvent) -> str:
     told = " The guests may have been emailed." if request.tell else ""
-    what = f"{request.title} was {_verb(request)}"
-    return f"I couldn't confirm whether {what}.{told} Please check the calendar."
+    both = ""
+    if _is_split(request):
+        both = f" The old and the new series may both be there from {_day(request)} on."
+    what = f"{_part(request)} was {_verb(request)}"
+    return f"I couldn't confirm whether {what}.{both}{told} Please check the calendar."
 
 
 def _as_wanted(request: PendingEvent) -> str:
     """Without saying who did it, because that isn't known."""
     told = " I couldn't confirm whether the guests were emailed." if request.tell else ""
     if request.action == "delete":
-        return f"{request.title} is gone from the calendar.{told}"
-    return f"The change to {request.title} is in the calendar.{told}"
+        return f"{_what(request)} is gone from the calendar.{told}"
+    return f"The change to {_part(request)} is in the calendar.{told}"
+
+
+def _not_simply_saved(request: PendingEvent, saved: SavedPart, nothing: str) -> str:
+    if saved == "changed_since":
+        return _changed_since(request, nothing)
+    if saved == "as_wanted":
+        return _as_wanted(request)
+    if _is_split(request):
+        return split_result(request.title, _day(request), saved)
+    return unconfirmed(request)
+
+
+def _part(request: PendingEvent) -> str:
+    """How much of a series it is about, for the middle of a sentence."""
+    if request.scope == "all":
+        return f"the series {request.title}"
+    if request.scope == "following":
+        return f"{request.title} from {_day(request)} on"
+    return request.title
+
+
+def _what(request: PendingEvent) -> str:
+    """The same for the start of a sentence."""
+    part = _part(request)
+    return f"The{part.removeprefix('the')}" if request.scope == "all" else part
+
+
+def _day(request: PendingEvent) -> str:
+    return request.split[:10]
+
+
+def _is_split(request: PendingEvent) -> bool:
+    return request.scope == "following" and request.action == "change"
+
+
+def _has_ended(series: Event, split: str) -> bool:
+    start = datetime.fromisoformat(split) if "T" in split else date.fromisoformat(split)
+    return same_rule(series.rule, end_before(series.rule, start))
+
+
+def _id_for(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
+def _version(event: Event, series: Event) -> str:
+    """`series` is the event itself if it isn't an occurrence."""
+    return version(event, None if series is event else series)
 
 
 def _verb(request: PendingEvent) -> str:
@@ -470,7 +704,7 @@ def _verb(request: PendingEvent) -> str:
 
 def _changed_since(request: PendingEvent, nothing: str) -> str:
     return (
-        f"{request.title} has changed since I asked you. {nothing} "
+        f"{_what(request)} has changed since I asked you. {nothing} "
         "If you still want it, ask me again."
     )
 
