@@ -117,7 +117,7 @@ If the bot says the sign-in must be renewed, repeat step 3 and restart it as sho
 
 ## Changing limits
 
-To change the time, usage and file limits, set `limits` in `main/terraform.tfvars`, then deploy. The names and defaults are in `src/assistant/config.py`.
+Set `limits` in `main/terraform.tfvars`, then deploy. [Settings](../docs/settings.md#limits) lists every limit and its default.
 
 ## Keeping bootstrap's state in the bucket
 

@@ -20,6 +20,8 @@ A Telegram assistant for one person. It keeps your Google Sheets up to date and 
 - create new sheets, after you approve them (optional setup);
 - explain how it works, if you ask it.
 
+[Features](docs/features.md) explains each of these, how to set it up and what it can't do.
+
 **It can't** read voice notes or videos, search the web, run scheduled tasks that need judgement, delete or share files, or reach anything outside the folder.
 
 This is a personal project, shared as it is. There is no promised support.
@@ -43,7 +45,7 @@ Prices checked on 2026-12-29. Yours depend on how you use it.
 **Set limits before you start:**
 
 - Set a [spend limit](https://platform.claude.com/settings/limits) in the Claude Console. It is the only thing that stops Claude spending.
-- Jarvis takes at most 100 requests a day. You can lower that with `limits = { daily_runs = 30 }`.
+- Jarvis takes at most 100 requests a day. You can lower that with `limits = { daily_runs = 30 }`, one of the [limits](docs/settings.md#limits) you can change.
 - `monthly_budget` makes Google email you about its costs. It stops nothing.
 
 ## Setup
@@ -116,6 +118,8 @@ Fill in `infra/main/terraform.tfvars`. Use the same `project_id`, `billing_accou
 - `time_zone`: a name from [this list](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones), such as `Europe/London`.
 - `decimal_separator`: set it to `","` if your sheets write 7,5 and not 7.5.
 
+[Settings](docs/settings.md) explains these and all the optional ones.
+
 ### 6. Deploy
 
 Start Docker, then:
@@ -130,15 +134,9 @@ Send your bot "Which files can you see?". If it lists the sheets in your folder,
 
 ## Optional
 
-**Your own instructions.** Tell Jarvis how your sheets work, and what you mean by short messages:
-
-1. `cp instructions.example.md instructions.md`, and change it. Git ignores this file.
-2. Set `instructions_file = "instructions.md"` in `infra/main/terraform.tfvars`.
-3. Run `deploy.py` again.
-
-The text is sent to Claude with each request, and is stored in the Terraform state and in Cloud Run's settings. Never put passwords in it. It can have 20,000 characters.
-
-**Creating sheets from the chat.** The bot's own account can't own files, so this needs a sign-in of yours. See [Letting the bot create sheets](infra/README.md#letting-the-bot-create-sheets).
+- **Your own instructions** tell Jarvis how your sheets work, and what you mean by short messages. See [Personal instructions](docs/features.md#personal-instructions).
+- **Creating sheets from the chat** needs a Google sign-in of yours. See [Creating sheets](docs/features.md#creating-sheets).
+- **Limits**, such as the number of requests a day, can be changed. See [Settings](docs/settings.md#limits).
 
 ## Your data
 
@@ -165,7 +163,7 @@ After you change `time_zone`, a repeating reminder comes once more at its old mo
 | The bot doesn't answer at all | `uv run python scripts/set_webhook.py --info` shows Telegram's last error. Check that `CHAT_ID` is your own ID, and `owner_id` in `terraform.tfvars` too |
 | It says that something went wrong | Google emails you the reason. Often the Anthropic credit or spend limit has run out |
 | It sees no files | Share the folder itself with the bot's address, as Editor, and check `folder_id` |
-| It says that creating files isn't set up | See "Creating sheets from the chat" above |
+| It says that creating files isn't set up | See [Creating sheets](docs/features.md#creating-sheets) |
 
 More commands, such as going back to an earlier version, are in [infra/README.md](infra/README.md).
 
@@ -193,7 +191,7 @@ In `src/assistant/`, `main.py` puts the parts together, `prompt.py` has Claude's
 
 The checks and hooks also need [gitleaks](https://github.com/gitleaks/gitleaks). GitHub runs all of them on each pull request. Pull requests are welcome, but may wait a while for an answer.
 
-`CLAUDE.md` and `.claude/skills/` have the rules for working on this with Claude Code.
+A change to a feature or setting also updates [Features](docs/features.md) and [Settings](docs/settings.md). `CLAUDE.md` and `.claude/skills/` have the rules for working on this with Claude Code.
 
 | Script in `scripts/` | What it does |
 |---|---|
