@@ -10,6 +10,7 @@ The code must fit any owner. Names, places, time zones and rules about particula
 - **Never open or print secrets:** `.env*`, `credentials*.json`, `*.tfvars`, Terraform state, `instructions.md` and `.claude/settings.local.json`. Scripts may read a value from them, but never show it.
 - **The live bot is only ever asked questions,** with `scripts/ask_live.py`. Never ask it for a change.
 - **Keep `src/assistant/help.md` true.** It is what Jarvis tells the owner about itself. Any change to what it can do, its buttons, messages, limits, reminders, undo, costs or alerts updates it in the same commit, even if the change is in `infra/`.
+- **Keep `docs/features.md` and `docs/settings.md` true.** A change to a feature, setting or limit updates them in the same commit, including how to set it up. Examples never hold anyone's real address, project or IDs.
 - **`scripts/check_phrases.py` costs money and is optional.** Ask the owner before every run.
 - Test everything else on the fakes in `tests/fakes.py`, or on a throwaway sheet.
 

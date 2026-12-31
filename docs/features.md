@@ -1,0 +1,169 @@
+# Features
+
+What Jarvis can do, and how to set up each part. If you don't have it running yet, start with [the setup](../README.md#setup). [Settings](settings.md) explains every setting and limit named here, and how to change one.
+
+You can also ask Jarvis itself, such as "What does Snooze do?".
+
+## Google Sheets
+
+Jarvis finds the right sheet in one shared Drive folder, reads it, changes cells, and adds rows and tabs. It saves a clear request without asking, and confirms it in a short sentence. If two rows or files could match, it asks which one.
+
+**Try it:** "Watered the calathea", "Add a row: soil, 25.00", "Which invoices aren't paid?"
+
+**Set up:** Share a folder with your bot's address. **This address is different for every deployment**, because it contains your project's ID: `assistant@PROJECT_ID.iam.gserviceaccount.com`. This command shows yours:
+
+    terraform -chdir=infra/bootstrap output assistant_email
+
+1. In Google Drive, share the folder with that address as **Editor**.
+2. Set `folder_id` to the last part of the folder's address in the browser, then deploy.
+3. Put the sheets that Jarvis may use in the folder or in its subfolders. It needs nothing else to find a new one.
+
+**Settings and limits:** `folder_id`, and `decimal_separator` if your sheets write 7,5 instead of 7.5. One read shows at most 200 rows and 40 columns, so Jarvis reads a big sheet in parts.
+
+**It can't:** reach a file outside the folder, delete rows, tabs or files, change colours and other formatting, or share files.
+
+## Formulas and approval
+
+Jarvis can explain how a value is calculated, and write formulas. It asks first if a change would add or replace a formula, or type over a cell that another cell's formula fills. The message shows the exact change with **Approve** and **Cancel**. Nothing is saved before you tap Approve, and the cells are checked again first.
+
+**Try it:** "How is the next watering date calculated?", "Make it 5 days instead of 4"
+
+**Set up:** Nothing to set up.
+
+**Settings and limits:** `limits.approval_hours` is how long the buttons work.
+
+**It can't:** notice a formula that fills a cell but leaves it looking empty. Typing there saves without asking, and can stop the formula. Undo brings it back.
+
+## Undo
+
+Jarvis records every change it makes to a sheet. Undo takes back the latest one, and asking again takes back the one before.
+
+**Try it:** "Undo"
+
+**Set up:** Nothing to set up.
+
+**Settings and limits:** None.
+
+**It can't:** remove a tab or a sheet that it made, or undo a change if the cells have changed since. Reminders and remembered facts aren't covered: ask Jarvis to change them.
+
+## Files and photos
+
+Jarvis answers questions about files that you send in the chat or keep in the folder: photos, PDFs, text files, Google Docs and Slides, and Word, Excel and PowerPoint files. It can save something from a file to a sheet, or set a reminder from it, if you ask.
+
+**Try it:** a photo of a receipt with "How much was the soil?"
+
+**Set up:** Nothing to set up for the chat. For other files, put them in the shared folder.
+
+**Settings and limits:** `limits.file_mb` and `limits.pdf_pages`. Only the first 200,000 characters of a long text or Office file are read, and Jarvis says so. Each question about a file reads it again, so big files cost more.
+
+**It can't:** change these files, listen to voice notes, watch videos, or open a file that needs a password.
+
+## Reminders
+
+A reminder sends a text at a set time, once or every day, week or month. Its message has two buttons. **Done** only confirms, and a repeating reminder still comes again. **Snooze** sends it again in an hour, unless its next regular time is sooner. Reminders don't use Claude, so they cost nothing there and work even after the daily limit.
+
+**Try it:** "Remind me tomorrow at 15 to call the dentist", "Which reminders do I have?", "Move it to 16", "Cancel the dentist one"
+
+**Set up:** Nothing to set up. Check that `time_zone` is right.
+
+**Settings and limits:** `time_zone`, and `limits.approval_hours` for the buttons. Jarvis looks every minute for what is due. A message that is more than 5 minutes late says so.
+
+**It can't:** do work that needs judgement at a set time, such as "every Friday, sum up my week". Its text is fixed when you set it.
+
+## Sheet checks
+
+A sheet check looks at a column of dates at a set time, and writes to you only if something is due or a date can't be read. **Done** writes today's date for every row listed. **Tomorrow** checks again the next day. If only some rows are done, write their names instead of tapping Done.
+
+**Try it:** "Every day at 9 tell me which plants need water"
+
+**Set up:** The sheet needs these columns, and Jarvis finds them itself:
+
+| Column | Example | Rules |
+|---|---|---|
+| A name for each row | Calathea | |
+| The next due date | 2026-12-25 | Real dates, not text. Usually a formula, such as the last date plus 4 days |
+| The date it was last done | 2026-12-21 | Typed dates, not formulas, because Done writes here |
+
+**Settings and limits:** `time_zone`, and `limits.approval_hours` for the buttons. If Google is down, the check keeps trying for up to an hour. If the sheet still can't be read, Jarvis says so and tries again the next day.
+
+**It can't:** mark only some of the rows with the button, or check anything but dates.
+
+## Creating sheets
+
+Jarvis suggests a name and columns for a new sheet, with **Create** and **Change**. It makes the sheet in the shared folder only after you tap Create.
+
+**Try it:** "Start a book list"
+
+**Set up:** This is optional. The bot's own account can't own files, so it needs a sign-in of yours. Follow [Letting the bot create sheets](../infra/README.md#letting-the-bot-create-sheets), which ends with setting `file_creation_enabled = true` and deploying. Without it, Jarvis can still use sheets that you make yourself.
+
+**Settings and limits:** `file_creation_enabled`, and `limits.approval_hours` for the buttons. With your sign-in, Jarvis can only create files and edit the ones it made.
+
+**It can't:** create other types of files, or undo a created sheet. Delete it in Google Drive.
+
+## Remembered facts
+
+Jarvis keeps lasting facts that you tell it, such as which file is for what, and uses them in later chats.
+
+**Try it:** "Remember that bills are in the Home sheet", "Forget that"
+
+**Set up:** Nothing to set up. For longer rules, use [personal instructions](#personal-instructions).
+
+**Settings and limits:** A fact has at most 2,000 characters.
+
+**It can't:** bring back a fact after you ask it to forget it.
+
+## Personal instructions
+
+A file of your own that tells Jarvis how your sheets work, and what you mean by short messages. It is added to the general instructions, and can't lift their safety rules.
+
+**Try it:** after the setup, ask "How do you log my workouts?"
+
+**Set up:** This is optional.
+
+1. `cp instructions.example.md instructions.md`, and change it. Git ignores this file.
+2. Set `instructions_file = "instructions.md"` in `infra/main/terraform.tfvars`.
+3. Deploy. Do this after each change to the file too.
+
+**Never put passwords in it.** The text is sent to Claude with each request, and is stored in the Terraform state and in Cloud Run's settings.
+
+**Settings and limits:** `instructions_file`. The file can have 20,000 characters and 30,000 bytes. Letters such as ż take two bytes.
+
+**It can't:** change by itself. Jarvis can't edit this file.
+
+## Chats and questions
+
+Jarvis remembers the current chat, so you can write "and the other one too". When something is unclear, it asks, often with a button for each answer. You can also type the answer. Messages that you send while it works wait in a queue.
+
+**Try it:** "/new" for a new chat, or "What can you do?"
+
+**Set up:** Nothing to set up.
+
+**Settings and limits:** `limits.idle_hours` without a message starts a new chat. So does an update that changes Jarvis's instructions or tools. A new chat forgets the old one, but not reminders, remembered facts or what undo needs. `limits.approval_hours` is how long the answer buttons work.
+
+**It can't:** look things up in an earlier chat, search the web, or talk to anyone but you.
+
+## Limits
+
+Jarvis stops slow requests and too many of them, and always says what was saved. A slow request shows a **Stop** button. What was already saved stays saved.
+
+**Try it:** "How many requests do I have a day?"
+
+**Set up:** This is optional. Set `limits` in `infra/main/terraform.tfvars`, then deploy:
+
+    limits = { daily_runs = 30, idle_hours = 8 }
+
+**Settings and limits:** [All limits](settings.md#limits), with their defaults.
+
+**It can't:** limit what Claude costs. Set a [spend limit](https://platform.claude.com/settings/limits) in the Claude Console for that.
+
+## Alerts and budget
+
+Google emails you when Jarvis logs an error, when requests fail, when reminders have stopped for about 10 minutes, and when your Google Cloud costs reach 50%, 90% or 100% of a monthly amount.
+
+**Try it:** the emails come by themselves. There is nothing to ask.
+
+**Set up:** Set `alert_email`, which the setup already asks for. To change the amount, set `monthly_budget`. Then deploy.
+
+**Settings and limits:** `alert_email`, `billing_account` and `monthly_budget`.
+
+**It can't:** stop any spending. The budget only sends emails, and leaves out Claude, which Anthropic bills separately.

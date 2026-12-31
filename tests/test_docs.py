@@ -4,11 +4,39 @@ import re
 from dataclasses import fields
 from pathlib import Path
 
+import pytest
+
 from assistant.config import Limits
+from assistant.tools import build_registry
 
 ROOT = Path(__file__).parent.parent
 SETTINGS = (ROOT / "docs" / "settings.md").read_text(encoding="utf-8")
+FEATURES = (ROOT / "docs" / "features.md").read_text(encoding="utf-8")
 VARIABLES = (ROOT / "infra" / "main" / "variables.tf").read_text(encoding="utf-8")
+# The section of features.md that describes each tool. A new tool needs both.
+TOOL_SECTIONS = {
+    "list_files": "Google Sheets",
+    "read_sheet": "Google Sheets",
+    "change_cells": "Google Sheets",
+    "append_row": "Google Sheets",
+    "add_tab": "Google Sheets",
+    "read_formulas": "Formulas and approval",
+    "undo_last_change": "Undo",
+    "read_file": "Files and photos",
+    "create_reminder": "Reminders",
+    "list_schedules": "Reminders",
+    "change_schedule": "Reminders",
+    "cancel_schedule": "Reminders",
+    "create_sheet_check": "Sheet checks",
+    "create_sheet_file": "Creating sheets",
+    "remember": "Remembered facts",
+    "forget": "Remembered facts",
+    "ask_choice": "Chats and questions",
+    "read_help": "Chats and questions",
+}
+OTHER_SECTIONS = {"Personal instructions", "Limits", "Alerts and budget"}
+PARTS = ("**Try it:**", "**Set up:**", "**Settings and limits:**", "**It can't:**")
+PAGES = [ROOT / "README.md", ROOT / "infra" / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
 EXAMPLES = {"ada@example.com", "assistant@PROJECT_ID.iam.gserviceaccount.com"}
 
 
@@ -28,5 +56,55 @@ def test_every_limit_is_explained_with_its_default():
     assert shown == {f"limits.{f.name}": str(f.default) for f in fields(Limits)}
 
 
-def test_examples_hold_no_real_addresses():
-    assert set(re.findall(r"[\w.+-]+@[\w.-]+\w", SETTINGS)) <= EXAMPLES
+@pytest.mark.parametrize("page", ["settings.md", "features.md"])
+def test_examples_hold_no_real_addresses(page):
+    text = (ROOT / "docs" / page).read_text(encoding="utf-8")
+    assert set(re.findall(r"[\w.+-]+@[\w.-]+\w", text)) <= EXAMPLES
+
+
+def sections(text: str) -> dict[str, str]:
+    """The text under each second-level heading."""
+    parts = re.split(r"^## (.+)$", text, flags=re.MULTILINE)
+    return dict(zip(parts[1::2], parts[2::2], strict=True))
+
+
+def test_every_tool_has_a_section():
+    assert {schema["name"] for schema in build_registry().schemas()} == set(TOOL_SECTIONS)
+    assert set(sections(FEATURES)) == set(TOOL_SECTIONS.values()) | OTHER_SECTIONS
+
+
+def test_every_section_has_the_same_parts():
+    found = sections(FEATURES)
+    assert found
+    missing = [(name, p) for name, text in found.items() for p in PARTS if p not in text]
+    assert missing == []
+
+
+def anchors(page: Path) -> set[str]:
+    """As GitHub makes them from the headings."""
+    headings = re.findall(r"^#+ (.+)$", page.read_text(encoding="utf-8"), re.MULTILINE)
+    return {re.sub(r"[^\w\- ]", "", heading.lower()).replace(" ", "-") for heading in headings}
+
+
+def broken_links(pages: list[Path]) -> list[str]:
+    broken = []
+    for page in pages:
+        for link in re.findall(r"\]\(([^)\s]+)\)", page.read_text(encoding="utf-8")):
+            if link.startswith(("http:", "https:")):
+                continue
+            path, _, anchor = link.partition("#")
+            target = (page.parent / path).resolve() if path else page
+            if not target.exists() or (anchor and anchor not in anchors(target)):
+                broken.append(f"{page.relative_to(page.parents[1])}: {link}")
+    return broken
+
+
+def test_links_between_pages_work():
+    assert broken_links(PAGES) == []
+
+
+def test_a_renamed_heading_is_noticed(tmp_path):
+    page = tmp_path / "docs" / "page.md"
+    page.parent.mkdir()
+    page.write_text("## New name\n[old](#old-name) [new](#new-name) [gone](gone.md)")
+    assert broken_links([page]) == ["docs/page.md: #old-name", "docs/page.md: gone.md"]
