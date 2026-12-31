@@ -16,6 +16,8 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive",
     "https://www.googleapis.com/auth/spreadsheets",
 ]
+# Asked for apart from SCOPES, so that neither sign-in can do what the other does.
+CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.events"
 FOLDER_TYPE = "application/vnd.google-apps.folder"
 FILE_FIELDS = "id,name,mimeType,modifiedTime,size"
 CACHE_SECONDS = 60
@@ -49,7 +51,18 @@ def google_services(google_call_seconds: float = 15) -> tuple[Any, Any]:
     return services_for(credentials, google_call_seconds)
 
 
+def calendar_service(google_call_seconds: float = 15) -> Any:
+    """The Calendar service, signed in as the bot's service account."""
+    credentials, _ = google.auth.default(scopes=[CALENDAR_SCOPE])
+    return _service("calendar", "v3", credentials, google_call_seconds)
+
+
 def services_for(credentials: Any, google_call_seconds: float) -> tuple[Any, Any]:
+    drive = _service("drive", "v3", credentials, google_call_seconds)
+    return drive, _service("sheets", "v4", credentials, google_call_seconds)
+
+
+def _service(name: str, version: str, credentials: Any, google_call_seconds: float) -> Any:
     def http() -> AuthorizedHttp:
         return AuthorizedHttp(credentials, http=httplib2.Http(timeout=google_call_seconds))
 
@@ -57,10 +70,7 @@ def services_for(credentials: Any, google_call_seconds: float) -> tuple[Any, Any
     def request(_shared_http: Any, *args: Any, **kwargs: Any) -> HttpRequest:
         return HttpRequest(http(), *args, **kwargs)
 
-    def service(name: str, version: str) -> Any:
-        return build(name, version, http=http(), requestBuilder=request, cache_discovery=False)
-
-    return service("drive", "v3"), service("sheets", "v4")
+    return build(name, version, http=http(), requestBuilder=request, cache_discovery=False)
 
 
 async def call_google(request: Any, seconds: float) -> Any:

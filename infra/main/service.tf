@@ -48,6 +48,9 @@ resource "google_cloud_run_v2_service" "bot" {
           OWNER_NAME        = var.owner_name
           TIME_ZONE         = var.time_zone
           DECIMAL_SEPARATOR = var.decimal_separator
+
+          CALENDAR_IDS    = jsonencode(var.calendar_ids)
+          ASSISTANT_EMAIL = data.google_service_account.assistant.email
           }, local.instructions == "" ? {} : {
           INSTRUCTIONS = local.instructions
         }, { for name, value in var.limits : "LIMIT_${upper(name)}" => tostring(value) })

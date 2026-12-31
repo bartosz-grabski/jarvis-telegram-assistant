@@ -27,6 +27,7 @@ Keys and tokens are not settings. They go in `.env.telegram`, as in [the setup](
 | `decimal_separator` | `"."` | What your sheets write decimals with. Use `","` for numbers such as 7,5 | `","` |
 | `instructions_file` | `""` | A file with your own instructions, as a path from the root of the repository. See [Personal instructions](features.md#personal-instructions) | `"instructions.md"` |
 | `file_creation_enabled` | `false` | Lets Jarvis create sheets. Turn it on only after you have stored a sign-in, or Jarvis can't start. See [Creating sheets](features.md#creating-sheets) | `true` |
+| `calendar_ids` | `[]` | The calendars that Jarvis may use, shared with the bot's address. All are read, and new events go in the first. Jarvis doesn't use the calendar, or the two calendar limits below, until the version that adds it | `["YOUR_CALENDAR_ID"]` |
 | `monthly_budget` | `20` | The Google Cloud cost a month that you want emails about, as a whole number in your billing account's currency. It stops nothing, and leaves out Claude | `10` |
 | `limits` | `{}` | The limits below that should differ from their defaults | `{ daily_runs = 30 }` |
 
@@ -55,6 +56,8 @@ Write them together in `limits`, without `limits.` in front. All are whole numbe
 | `limits.idle_hours` | 4 | hours | After this long without a message, the next one starts a new chat |
 | `limits.file_mb` | 10 | MB | The biggest file that Jarvis reads. Telegram gives bots only files of up to 20 MB, so a higher value helps only for files in the folder |
 | `limits.pdf_pages` | 50 | pages | The longest PDF that Jarvis reads |
+| `limits.calendar_days` | 62 | days | The longest stretch of the calendar that Jarvis lists at once |
+| `limits.calendar_events` | 200 | events | The most events in one listing. A longer list says that it was cut off |
 | `limits.wrap_up` | 135 | seconds | Internal: when Claude is told to finish. Keep it below `stop` |
 | `limits.google_call` | 15 | seconds | Internal: how long one call to Google may take |
 | `limits.max_rounds` | 15 | steps | Internal: how many times Claude may use its tools in one request |

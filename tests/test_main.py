@@ -169,6 +169,15 @@ def test_terraform_passes_the_owner_settings():
         assert re.search(rf"^\s*{name}\s*=", service, re.MULTILINE), name
 
 
+def test_terraform_passes_the_calendar_settings():
+    service = (VARIABLES.parent / "service.tf").read_text()
+    for name, value in (
+        ("CALENDAR_IDS", "jsonencode(var.calendar_ids)"),
+        ("ASSISTANT_EMAIL", "data.google_service_account.assistant.email"),
+    ):
+        assert re.search(rf"^\s*{name}\s*=\s*{re.escape(value)}$", service, re.MULTILINE), name
+
+
 # Google returns only the fields that were asked for
 
 
