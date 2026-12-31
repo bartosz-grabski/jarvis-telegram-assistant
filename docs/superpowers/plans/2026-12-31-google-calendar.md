@@ -116,7 +116,7 @@ class Calendars:
     def require(self, calendar_id: str) -> str
     async def between(self, first: date, last: date) -> tuple[list[Event], bool]   # and whether cut off
     async def find(self, calendar_id: str, event_id: str) -> Event | None          # None: gone or cancelled
-    async def occurrences(self, series: Event, since: datetime, cancelled: bool = False) -> list[Event]
+    async def occurrences(self, series: Event, since: datetime, cancelled: bool = False) -> tuple[list[Event], bool]   # and whether cut off
 ```
 
 - [ ] **Step 1: Move `FakeCalendar` to `tests/fakes.py` unchanged,** and import it in `test_calendar_access.py`. Run that file. Expected: 27 passed. Then extend it: `singleEvents`, `timeMin`, `timeMax`, `pageToken`, daily and weekly rules, `showDeleted`, and `calendar_error`, a status that every call for the calendar gets.
@@ -236,7 +236,7 @@ def end_before(rule: tuple[str, ...], start: datetime | date) -> tuple[str, ...]
 def rest_of(rule: tuple[str, ...], used: int) -> tuple[str, ...]             # lowers COUNT by `used`
 
 # calendars.py
-async def at_risk(self, series: Event, since: datetime | None) -> list[Event]   # moved or cancelled one by one
+async def at_risk(self, series: Event, since: datetime | None) -> tuple[list[Event], bool]   # moved or cancelled one by one, and whether there may be more
 async def save_scope(self, event: Event, series: Event | None, scope: str, body: dict, tell: bool) -> str
 ```
 
@@ -251,6 +251,7 @@ async def save_scope(self, event: Event, series: Event | None, scope: str, body:
   - With hand-moved or cancelled occurrences in the affected part, a new time or a split needs Confirm, and the message lists up to 5 of them and the number of the rest. A new title for `all` doesn't.
   - Changing `following` with guests is refused, with the reason and Google Calendar as the way to do it. Deleting it works after a tap.
   - A series with a video link needs Confirm when split, and the message says that the new part won't have it.
+  - If the list of occurrences is cut off, a new time or a split needs Confirm, and the message says that there may be more. `at_risk` returns that too.
 - [ ] **Step 2: Run them.** Expected: fail. **Step 3: Implement.** Do all date arithmetic in the series' own zone. `at_risk` reads the occurrences with `showDeleted=True` and compares `start` with `originalStartTime`.
 - [ ] **Step 4: Run** `uv run python scripts/check.py tests`. Expected: pass. **Step 5: Commit** `Change one, following or all events of a series`
 
