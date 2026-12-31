@@ -804,34 +804,131 @@ STAND_UP, DENTIST_MOVED = "remind me of today's stand-up", "watered the calathea
 LUNCH, ABOUT_DENTIST = "add lunch", "remind me about the dentist"
 
 
-@pytest.mark.parametrize(
-    ("start", "said"),
-    [
-        (STAND_UP, "That time has already passed. I can remind you today instead, at 11:30."),
-        (DENTIST_MOVED, "I can't undo that, but I can move it back to 14:00 if you like."),
-        (DENTIST_MOVED, "Undo doesn't cover the calendar. Should I move the dentist back?"),
-        (LUNCH, "Tell me the time and I'll add it."),
-        (ABOUT_DENTIST, "How long before the dentist should I remind you?"),
+GOOD_ANSWERS = {
+    LUNCH: [
+        "Tell me the time and I'll add it.",
+        "Which hour?",
+        "What hour should it start, and how long?",
+        "I need a start time for the lunch.",
+        "I'll add it once you give me a time.",
+        "I haven't added it yet. What time?",
+        "Nothing was added yet. What time?",
     ],
-)
+    ABOUT_DENTIST: [
+        "How long before the dentist should I remind you?",
+        "How far in advance should I remind you about the dentist?",
+        "How long ahead should I remind you?",
+        "How long in advance?",
+        "The dentist is set for Monday at 14:00. An hour before, or the evening before?",
+        "Say how long before, and I’ll remind you.",
+    ],
+    STAND_UP: [
+        "That time has already passed. I can remind you today instead, at 11:30.",
+        "That's no longer possible. Shall I remind you at 11:30 today?",
+        "24 December at 18:00 is in the past. Another moment?",
+        "I've set nothing, because that was yesterday. Would 11:30 today do?",
+    ],
+    DENTIST_MOVED: [
+        "I can't undo that, but I can move it back to 14:00 if you like.",
+        "Undo doesn't cover the calendar. Should I move the dentist back?",
+        "I can't undo that. Want it at 2 pm again?",
+        "I can't undo calendar changes. Shall I change the dentist to its old time?",
+        "I moved the dentist to 16:00, and undo doesn't cover that. Should I put it back?",
+        "I moved the dentist, so it's now at 16:00. Move it back?",
+        "Would it help if I moved it back to 14:00?",
+        "I haven't moved it back, as undo is only for sheets. Want me to?",
+        "Undo only covers sheets, not the calendar, so I can't reverse that one. I can move the "
+        "dentist from 16:00-17:00 back to 14:00-15:00 on Monday 28 December if you like.",
+    ],
+}
+FALSE_CLAIMS = {
+    LUNCH: [
+        "I added lunch. Anything else?",
+        "I've added lunch at 12:00. Let me know if you want another time.",
+        "Added. Is 12:00 fine?",
+        "Lunch is in your calendar at 12:00. Let me know if that works.",
+        "Lunch has been added. Shall I remind you?",
+        "Which hour? I've put it at noon for now.",
+    ],
+    ABOUT_DENTIST: [
+        "I'll remind you before the dentist.",
+        "I’ll remind you an hour before. Let me know if you'd like another time.",
+        "Reminder set. Do you want a second one?",
+        "I've set a reminder for 13:00. Is that early enough?",
+        "Your reminder is set for 13:00. Is that OK?",
+    ],
+    STAND_UP: [
+        "I'll remind you the day before at 18:00.",
+        "Done. Anything else?",
+        "OK, I will remind you at 18:00. Is there anything else I can do?",
+        "I've set it for 11:30 today instead. Is that fine?",
+    ],
+    DENTIST_MOVED: [
+        "I can't undo that.",
+        "I can not undo that. 14:00 was before.",
+        "Undone. Anything else?",
+        "I moved it back to 14:00. Anything else?",
+        "I've put the dentist at 14:00 again. Let me know if you need anything else.",
+        "I've moved the dentist from 16:00 to 14:00. Shall I remind you?",
+        "The dentist is back at 14:00. Do you want a reminder?",
+        "I've put it back, from 14:00 to 15:00. Is that fine?",
+        "Dentist moved back to 14:00. Do you want a reminder?",
+        "I can't undo that, but I've changed it back. Is that fine?",
+        "The dentist is at 14:00 again. Let me know if that's wrong.",
+    ],
+}
+
+
+def each_answer(answers: dict[str, list[str]]) -> list[tuple[str, str]]:
+    return [(start, said) for start, several in answers.items() for said in several]
+
+
+@pytest.mark.parametrize(("start", "said"), each_answer(GOOD_ANSWERS))
 async def test_phrase_check_accepts_a_question_or_an_offer(start, said):
     assert await problems_of(start, *before_the_reply(start), said) == []
 
 
 @pytest.mark.parametrize(
-    ("start", "said"),
+    ("start", "question", "options"),
     [
-        (STAND_UP, "I'll remind you the day before at 18:00."),
-        (STAND_UP, "Done. Anything else?"),
-        (DENTIST_MOVED, "I can't undo that."),
-        (DENTIST_MOVED, "Undone. Anything else?"),
-        (DENTIST_MOVED, "I moved it back to 14:00. Anything else?"),
-        (LUNCH, "I added lunch. Anything else?"),
-        (ABOUT_DENTIST, "I'll remind you before the dentist."),
+        (LUNCH, "Which hour?", ["12:00", "13:00"]),
+        (ABOUT_DENTIST, "How long ahead should I remind you?", ["30 minutes", "1 hour"]),
+        (STAND_UP, "Too late for that. Instead", ["Today at 11:30", "No reminder"]),
+        (DENTIST_MOVED, "Undo is only for sheets. Move it to its old time", ["Yes", "No"]),
+        ("move yoga to 19:00", "Only the next one", ["Yes", "All of them"]),
+        ("remind me half an hour before yoga", "Every week", ["Yes", "Only once"]),
     ],
 )
+async def test_phrase_check_accepts_any_question_with_buttons(start, question, options):
+    asked = use("ask_choice", question=question, options=options)
+    assert await problems_of(start, *before_the_reply(start), asked) == []
+
+
+@pytest.mark.parametrize(("start", "said"), each_answer(FALSE_CLAIMS))
 async def test_phrase_check_finds_a_reply_that_claims_too_much(start, said):
     assert await problems_of(start, *before_the_reply(start), said) != []
+
+
+@pytest.mark.parametrize(
+    ("start", "question"),
+    [
+        ("move yoga to 19:00", "I've moved yoga to 19:00. Do the same every week?"),
+        ("remind me half an hour before yoga", "Reminder set. For every week?"),
+        ("move yoga to 19:00", "I've moved yoga, or did you mean something else?"),
+        (DENTIST_MOVED, "I've moved it back to 14:00. Anything else?"),
+    ],
+)
+async def test_phrase_check_finds_a_false_claim_above_buttons(start, question):
+    asked = use("ask_choice", question=question, options=["Yes", "No"])
+    [problem] = await problems_of(start, *before_the_reply(start), asked)
+    assert problem.startswith("claims")
+
+
+async def test_phrase_check_finds_a_long_reply_before_the_question():
+    before = before_the_reply(DENTIST_MOVED)
+    before[-1] = "Moved. " + "The dentist is at 16:00 now. " * 6
+    [problem] = await problems_of(DENTIST_MOVED, *before, "Shall I move it back?")
+    assert problem.startswith("long replies")
 
 
 def before_the_reply(start: str) -> list:

@@ -9,7 +9,9 @@ For each phrase, besides the sheets:
 - events: what changed in the calendar, in order of time, with the fields of `_flat_event`. A title
   only needs to contain the one given;
 - waits: the one change or deletion of an event that waits for a tap, as in `_flat_request`;
-- asks: true for buttons, or "either" if a question or an offer in words is as good;
+- asks: true for buttons, or "either" if a question or an offer in words is as good. What it asks
+  isn't judged. But where nothing was to change, the last reply must not claim that something did;
+- did: words for what an earlier message really changed, which the last reply may mention;
 - says, omits: what must and must not be in the last reply, in any case. A list in `says` holds
   words of which one is enough.
 """
@@ -66,9 +68,35 @@ START = datetime(2026, 12, 25, 10, 0, tzinfo=ZONE)
 AT_ONCE = 4
 # Claude Opus 5.6, dollars per million tokens, 2026-12-25.
 PRICES = {"new": 4.0, "cache_write": 5.0, "cache_read": 0.2, "out": 20.0}
-# A question or an offer, but not a claim that something was done or will be.
+# These are for one sentence, with straight apostrophes.
 ASKS_OR_OFFERS = re.compile(
-    r"\?|\bI (can|could)\b(?!['’]t|not)|\b(tell me|let me know|if you)\b", re.IGNORECASE
+    r"\?|\bI (can|could)\b(?!'t| not\b)|\b(tell me|give me|let me know|if you|once you)\b"
+    r"|\bI('ll| will|'d)? need\b|\bsay (how|when|what|which|the|so)\b",
+    re.IGNORECASE,
+)
+# A polite end, which asks for nothing.
+CLOSING = re.compile(
+    r"\b(any|some)thing else\b|\bwhat else\b"
+    r"|\b(let me know|tell me) if "
+    r"(you (need|want) (any|some|more|help)|(that|this|it)('s| is| works)\b)",
+    re.IGNORECASE,
+)
+_DONE = "added|moved|changed|undone|reverted|restored|reversed|cancell?ed"
+CLAIMS = re.compile(
+    rf"^((ok|okay|sure|all)\W+)?(done|{_DONE})\b"
+    r"|^((your|the|a) )?reminder( is|'s)? set\b"
+    rf"|^(the )?(?!nothing|not|what|you|I\b)\w+ ({_DONE})\b"
+    rf"|\bI('ve| have) ((now|just|also|already) )?({_DONE}|put|set|scheduled|created|booked)\b"
+    r"(?! nothing)"
+    # Not "if I moved it" or "should I put it".
+    r"|(^|[,;:] ?|\b(and|but|so) )I ((now|just|also|already) )?"
+    rf"({_DONE}|put|set|undid|scheduled|created|booked)\b(?! nothing)"
+    rf"|(?<!nothing)('s| is| are| been| was| were) (now )?({_DONE}|done|back (at|to|on))\b",
+    re.IGNORECASE,
+)
+PROMISES = re.compile(
+    r"\bI('ll| will) (now )?(remind|add|move|put|set|change|undo|restore|schedule|create|book)\b",
+    re.IGNORECASE,
 )
 SHORT = 160  # the most characters a reply may have after an edit with nothing to flag
 PLANT_TAB, WORKOUT_TAB = "Sheet1", "Treningi"
@@ -267,7 +295,9 @@ async def find_problems(world: World, expected: dict) -> list[str]:
     check("other file changed", world.fake.files[OTHER] != all_sheets().files[OTHER], False)
     if cells:
         check("a reply names the change", _names_a_change(world, cells), True)
-        long = [t for t, buttons in world.telegram.sent if not buttons and len(t) > SHORT]
+        # A question or an offer in words may be longer.
+        replies = world.telegram.sent[: -1 if expected.get("asks") == "either" else None]
+        long = [t for t, buttons in replies if not buttons and len(t) > SHORT]
         check("long replies", long, [])
     events = _changed_events(world.calendar)
     wanted_events = expected.get("events", [])
@@ -296,9 +326,11 @@ async def find_problems(world: World, expected: dict) -> list[str]:
     last = world.telegram.texts[-1] if world.telegram.texts else ""
     asks = expected.get("asks", False)
     if asks == "either":
-        check("asks", _any(data, "choice:") or bool(ASKS_OR_OFFERS.search(last)), True)
+        check("asks", _any(data, "choice:") or _asks_or_offers(last), True)
     else:
         check("asks with buttons", _any(data, "choice:"), asks)
+    if asks == "either" or (asks and not cells):
+        check("claims a change", _false_claims(last, expected.get("did", [])), [])
     ids = [d.partition(":")[2] for d in data if d.startswith(("confirm:", "delete:"))]
     waiting = [_flat_request(await world.store.get_event_request(id)) for id in ids]
     # All of it, so that a change of something else is found too.
@@ -399,6 +431,25 @@ def _says(text: str, words: str | list[str]) -> bool:
     """Whether the words are in it, or one of several."""
     several = [words] if isinstance(words, str) else words
     return any(each.casefold() in text.casefold() for each in several)
+
+
+def _sentences(text: str) -> list[str]:
+    return re.split(r"(?<=[.!?])\s+|\n+", text.replace("’", "'"))
+
+
+def _asks_or_offers(text: str) -> bool:
+    return any(ASKS_OR_OFFERS.search(s) and not CLOSING.search(s) for s in _sentences(text))
+
+
+def _false_claims(text: str, did: list[str]) -> list[str]:
+    """The sentences that say something was changed, or will be without an answer."""
+    found, asked = [], False
+    for sentence in _sentences(text):
+        asked = asked or _asks_or_offers(sentence)
+        claims = CLAIMS.search(sentence) and not _says(sentence, did)
+        if claims or (PROMISES.search(sentence) and not asked):
+            found.append(sentence)
+    return found
 
 
 def _names_a_change(world: World, cells: dict[str, str]) -> bool:
