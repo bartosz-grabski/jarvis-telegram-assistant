@@ -187,6 +187,7 @@ Run on 2026-12-31 on an empty test calendar, shared as "Make changes and see eve
 4. When a series moves to another time, an occurrence is no longer listed under its old ID, which then reads as cancelled.
 5. An occurrence that was moved by hand goes back to the series' time when the series moves. When the series is split before it, it is gone.
 6. The bot can change and delete an event with a guest, and Google marks the shared calendar as its organiser (`organizer.self`). **So the rules for events with guests apply as written.** The check asked Google to email the guest, but can't see whether the email arrived.
+7. The bot can't create an event with a guest: status 403, `forbiddenForServiceAccounts`. So it can't make the new half of a split series that has guests.
 
 One deletion failed for a moment and worked when tried again, so writes need a retry.
 
