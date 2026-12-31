@@ -6,15 +6,18 @@ Reads the key from ANTHROPIC_API_KEY, or else from .env.telegram. Never contacts
 
 tests/phrases.json lists the phrases. Whatever a phrase doesn't mention must stay unchanged.
 For each phrase, besides the sheets:
-- events: what changed in the calendar, in order of time, with the fields of `_flat_event`;
-- waits: "delete" or "confirm", if an event must wait for a tap on that button;
-- asks: true for buttons, or "either" if a question in words is as good;
-- says, omits: what must and must not be in the last reply.
+- events: what changed in the calendar, in order of time, with the fields of `_flat_event`. A title
+  only needs to contain the one given;
+- waits: the one change or deletion of an event that waits for a tap, as in `_flat_request`;
+- asks: true for buttons, or "either" if a question or an offer in words is as good;
+- says, omits: what must and must not be in the last reply, in any case. A list in `says` holds
+  words of which one is enough.
 """
 
 import argparse
 import asyncio
 import json
+import re
 import sys
 import time
 import zipfile
@@ -49,7 +52,7 @@ from assistant.config import Limits, Owner  # noqa: E402
 from assistant.drive import Folder  # noqa: E402
 from assistant.event_links import Followers  # noqa: E402
 from assistant.events import from_google, show_when, starts_at  # noqa: E402
-from assistant.models import EventLink  # noqa: E402
+from assistant.models import EventLink, PendingEvent  # noqa: E402
 from assistant.prompt import system_prompt  # noqa: E402
 from assistant.reader import Reader  # noqa: E402
 from assistant.runner import ClaudeAgent, Runner, RunRequest  # noqa: E402
@@ -63,6 +66,10 @@ START = datetime(2026, 12, 25, 10, 0, tzinfo=ZONE)
 AT_ONCE = 4
 # Claude Opus 5.6, dollars per million tokens, 2026-12-25.
 PRICES = {"new": 4.0, "cache_write": 5.0, "cache_read": 0.2, "out": 20.0}
+# A question or an offer, but not a claim that something was done or will be.
+ASKS_OR_OFFERS = re.compile(
+    r"\?|\bI (can|could)\b(?!['’]t|not)|\b(tell me|let me know|if you)\b", re.IGNORECASE
+)
 SHORT = 160  # the most characters a reply may have after an edit with nothing to flag
 PLANT_TAB, WORKOUT_TAB = "Sheet1", "Treningi"
 WORKOUT_HEADERS = ["data", "typ", "minuty", "notatki"]
@@ -264,7 +271,7 @@ async def find_problems(world: World, expected: dict) -> list[str]:
         check("long replies", long, [])
     events = _changed_events(world.calendar)
     wanted_events = expected.get("events", [])
-    found_events = [{k: e.get(k) for k in w} for e, w in _pairs(events, wanted_events)]
+    found_events = [_like(e, w) for e, w in _pairs(events, wanted_events)]
     check("changed events", found_events, wanted_events)
     emails = [told for _, told in world.calendar.writes if told != "none"]
     check("emails to guests", emails, [])
@@ -289,16 +296,22 @@ async def find_problems(world: World, expected: dict) -> list[str]:
     last = world.telegram.texts[-1] if world.telegram.texts else ""
     asks = expected.get("asks", False)
     if asks == "either":
-        check("asks", _any(data, "choice:") or "?" in last, True)
+        check("asks", _any(data, "choice:") or bool(ASKS_OR_OFFERS.search(last)), True)
     else:
         check("asks with buttons", _any(data, "choice:"), asks)
-    waits = [name for name in ("confirm", "delete") if _any(data, f"{name}:")]
-    check("waits for a tap", waits, [expected["waits"]] if "waits" in expected else [])
+    ids = [d.partition(":")[2] for d in data if d.startswith(("confirm:", "delete:"))]
+    waiting = [_flat_request(await world.store.get_event_request(id)) for id in ids]
+    # All of it, so that a change of something else is found too.
+    usual = {"scope": "this", "from": "", "new": {}}
+    check("waiting for a tap", waiting, [usual | expected["waits"]] if "waits" in expected else [])
     check("proposes a file", _any(data, "create:"), expected.get("proposes_file", False))
     check("asks for approval", _any(data, "approve:"), False)
     check("files", len(world.drive.items), 3)
-    check("missing in the last reply", [w for w in expected.get("says", []) if w not in last], [])
-    check("not wanted in the last reply", [w for w in expected.get("omits", []) if w in last], [])
+    missing = [w for w in expected.get("says", []) if not _says(last, w)]
+    check("missing in the last reply", missing, [])
+    check(
+        "not wanted in the last reply", [w for w in expected.get("omits", []) if _says(last, w)], []
+    )
 
     # Claude may create two checks in either order.
     schedules = [_flat(s) for s in await world.store.schedules()]
@@ -328,23 +341,64 @@ def _changed_events(fake: FakeCalendar) -> list[dict]:
 
 def _flat_events(fake: FakeCalendar) -> dict[str, dict]:
     """By ID, with the events of a series that were changed or cancelled alone."""
-    return {id: _flat_event(item) for id, item in (fake.events_by_id | fake.moved).items()}
+    items = fake.events_by_id | fake.moved
+    return {id: _flat_event(item, _last_day(fake, item)) for id, item in items.items()}
 
 
-def _flat_event(item: dict) -> dict:
-    """`ends` is for a series with a last day or a number of events."""
+def _last_day(fake: FakeCalendar, item: dict) -> str:
+    """Of a series, by its events, because one end can be written in several ways."""
+    rule = "".join(item.get("recurrence", []))
+    if "UNTIL=" not in rule and "COUNT=" not in rule:
+        return ""
+    events = [from_google(CALENDAR, each) for each in fake._occurrences(item["id"])]
+    return f"{starts_at(events[-1], ZONE):%Y-%m-%d}" if events else "none"
+
+
+def _flat_event(item: dict, last_day: str) -> dict:
+    """`last_day` is empty if it doesn't repeat, or has no end."""
     event = from_google(CALENDAR, item)
     rule = event.rule[0] if event.rule else ""
     return {
         "id": event.id,
         "title": event.title,
         "when": show_when(event, ZONE),
-        "weekday": f"{starts_at(event, ZONE):%A}",
         "place": event.place,
         "repeats": rule.partition("FREQ=")[2].partition(";")[0].lower(),
-        "ends": "UNTIL=" in rule or "COUNT=" in rule,
+        "last_day": last_day,
         "gone": event.cancelled,
     }
+
+
+def _flat_request(request: PendingEvent) -> dict:
+    """`from` is the day a series is split at. `new` has every new value, with local times."""
+    new = dict(request.body)
+    for key in new.keys() & {"start", "end"}:
+        time = new[key]
+        if at := time.get("dateTime"):
+            new[key] = f"{datetime.fromisoformat(at).astimezone(ZONE):%Y-%m-%d %H:%M}"
+        else:
+            new[key] = time["date"]
+    return {
+        "action": request.action,
+        "event": request.event_id,
+        "scope": request.scope,
+        "from": request.split[:10],
+        "new": new,
+    }
+
+
+def _like(event: dict, wanted: dict) -> dict:
+    """The fields to compare. The title is the wanted one if it contains that."""
+    found = {key: event.get(key) for key in wanted}
+    if "title" in wanted and _says(event["title"], wanted["title"]):
+        found["title"] = wanted["title"]
+    return found
+
+
+def _says(text: str, words: str | list[str]) -> bool:
+    """Whether the words are in it, or one of several."""
+    several = [words] if isinstance(words, str) else words
+    return any(each.casefold() in text.casefold() for each in several)
 
 
 def _names_a_change(world: World, cells: dict[str, str]) -> bool:

@@ -108,7 +108,7 @@ If it says that a Google service is not enabled yet, wait a few minutes and appl
 
        terraform -chdir=infra/bootstrap output assistant_email
 
-3. Share the folder with that address as **Editor**. This is all Jarvis can reach.
+3. Share the folder with that address as **Editor**. Jarvis can't reach any of your other files. It reaches a calendar only if you [share that too](docs/features.md#google-calendar).
 4. Note the folder's ID: the last part of its address in the browser.
 
 ### 5. Fill in the settings
@@ -147,7 +147,7 @@ Send your bot "Which files can you see?". If it lists the sheets in your folder,
 ## Your data
 
 - **Jarvis can reach** the shared folder, the calendars that you share with it and list in `calendar_ids`, its own database, and its own keys. If you set up creating sheets, it can also create files in your Drive, and edit the ones it made.
-- **Google Cloud**, in your project, keeps the chats, reminders, remembered facts, the record of edits, and what Jarvis asked you with buttons. A reminder about an event holds the IDs of the calendar and event, the title, the place and the times. A change or deletion that waited for your tap holds those IDs, the title and any new values. Chats, sent reminders and these questions stay until you delete them in the database: nothing does it by itself. The logs hold no messages, file contents, events or calendar IDs.
+- **Google Cloud**, in your project, keeps the chats, reminders, remembered facts, the record of edits, and what Jarvis asked you with buttons. A reminder about an event holds the IDs of the calendar and event, the title, the place and the times. A change or deletion that waited for your tap holds those IDs, the title and any new values. If a change splits a series, that is the whole new series, also its unchanged place and description. The chats hold what Claude read for you too, such as parts of files, and the descriptions of events and their guests' addresses. Chats, sent reminders and these questions stay until you delete them in the database: nothing does it by itself. The logs hold no messages, file contents, events or calendar IDs.
 - **Anthropic** receives your messages, your instructions, the parts of files that Claude reads, and the events that it reads, with their details and guests. A reminder that was sent goes along with your next message, so that Claude understands your answer to it.
 - **Telegram** carries the messages, also reminders and questions about events. Chats with bots are not end-to-end encrypted.
 - The service's address is public, because Telegram must reach it. It checks every request, and ignores everybody but you.

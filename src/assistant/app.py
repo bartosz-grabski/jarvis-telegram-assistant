@@ -76,9 +76,10 @@ and send reminders. They are processed by:</p>
 <li>Anthropic's Claude, which works out what to do and writes the answers. It gets the
 messages, and the parts of files and the events that are read to answer them;</li>
 <li>Google Cloud, which runs Jarvis and stores its chats, reminders, notes, log of edits, and the
-changes that it asks about with buttons. For a reminder about an event, it stores the IDs of the
-event and its calendar, and the title, place and times. For a change to an event, it stores those
-IDs, the title and the new values;</li>
+changes that it asks about with buttons. The chats include what was read to answer, such as parts
+of files, and the descriptions and guests of events. For a reminder about an event, it stores the
+IDs of the event and its calendar, and the title, place and times. For a change to an event, it
+stores those IDs, the title and the new values, or the whole new series if a series is split;</li>
 <li>Telegram, which carries the messages, also reminders and questions about events.</li>
 </ul>
 <p>Chats, sent reminders and the changes it asked about aren't deleted automatically.</p>

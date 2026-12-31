@@ -22,14 +22,23 @@ TFVARS = ROOT / "infra" / "main" / "terraform.tfvars"
 TELEGRAM_TOKEN = "telegram-token"  # noqa: S105, a name and not a value
 WEBHOOK_SECRET = "webhook-secret"  # noqa: S105, a name and not a value
 ANTHROPIC_API_KEY = "anthropic-api-key"
-# The next text of a list, or its end, after commas and comments.
-LIST_ITEM = re.compile(
-    r'(?:[\s,]|#[^\n]*|//[^\n]*|/\*.*?\*/)*(?:"(?P<text>[^"\\\n]*)"|(?P<end>\]))', re.DOTALL
-)
+# A text, or a comment in one of the three forms that Terraform knows. A text can hold a "#".
+TEXT_OR_COMMENT = re.compile(r'"(?:[^"\\\n]|\\.)*"|#[^\n]*|//[^\n]*|/\*.*?(?:\*/|\Z)', re.DOTALL)
+LIST_ITEM = re.compile(r'[\s,]*(?:"(?P<text>[^"\\\n]*)"|(?P<end>\]))')  # the next text, or the end
 
 
 class ScriptError(Exception):
     """A problem to show the user. The message must not contain secret values."""
+
+
+def _without_comments(text: str) -> str:
+    """With spaces in their place, so that each setting still starts its line."""
+
+    def blank(found: re.Match[str]) -> str:
+        part = found[0]
+        return part if part.startswith('"') else re.sub(r"[^\n]", " ", part)
+
+    return TEXT_OR_COMMENT.sub(blank, text)
 
 
 def setting(name: str, path: Path | None = None) -> str:
@@ -44,7 +53,7 @@ def optional_setting(name: str, path: Path | None = None) -> str | None:
     if not path.exists():
         raise ScriptError(f"{path} does not exist. The README says how to make it.")
     line = rf'^[ \t]*{name}[ \t]*=[ \t]*(?:"([^"\n]*)"|([\w.-]+))'
-    found = re.search(line, path.read_text(), re.MULTILINE)
+    found = re.search(line, _without_comments(path.read_text()), re.MULTILINE)
     return (found[1] or found[2]) if found else None
 
 
@@ -53,7 +62,7 @@ def list_setting(name: str, path: Path | None = None) -> list[str]:
     path = path or TFVARS
     if not path.exists():
         raise ScriptError(f"{path} does not exist. The README says how to make it.")
-    text = path.read_text()
+    text = _without_comments(path.read_text())
     found = re.search(rf"^[ \t]*{name}[ \t]*=[ \t]*(\[)?", text, re.MULTILINE)
     if not found:
         return []

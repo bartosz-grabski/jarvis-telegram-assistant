@@ -275,6 +275,8 @@ async def test_public_pages(world):
     for words in (
         "events in the calendars that its user shares",
         "title, place and times",
+        "descriptions and guests of events",
+        "whole new series",
         "Google emails the guests",
         "aren't deleted automatically",
         "stop sharing",

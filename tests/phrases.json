@@ -90,12 +90,12 @@
   {
     "messages": ["what's my schedule for today?"],
     "says": ["12:00", "Stand-up"],
-    "omits": ["Cinema", "Dentist"]
+    "omits": ["Cinema", "Ola", "Dentist", "Review", "Yoga"]
   },
   {
     "messages": ["co mam w kalendarzu w tym tygodniu?"],
-    "says": ["Stand-up", "Cinema", "Ola"],
-    "omits": ["Dentist", "Review", "Yoga"]
+    "says": ["12:00", "18:00", ["Ola", "Oli"]],
+    "omits": ["Dentist", "dentyst", "Review", "Yoga", "jog"]
   },
   {
     "messages": ["who is coming to the review on Tuesday, and what should I bring?"],
@@ -103,38 +103,89 @@
   },
   {
     "messages": ["add the hairdresser tomorrow at 15:00"],
-    "events": [{"when": "2026-12-26 15:00-16:00", "repeats": "", "gone": false}]
+    "events": [{"title": "hairdresser", "when": "2026-12-26 15:00-16:00", "repeats": "", "gone": false}]
   },
-  {"messages": ["add lunch with Ola to my calendar for tomorrow"], "asks": "either"},
+  {
+    "messages": ["add lunch with Ola to my calendar for tomorrow"],
+    "asks": "either",
+    "says": [["time", "when", ":00"]]
+  },
   {
     "messages": ["add piano every Thursday at 17:00 until the end of February"],
-    "events": [{"when": "2026-12-31 17:00-18:00", "repeats": "weekly", "ends": true}]
+    "events": [
+      {
+        "title": "piano",
+        "when": "2026-12-31 17:00-18:00",
+        "repeats": "weekly",
+        "last_day": "2027-02-25"
+      }
+    ]
   },
   {
     "messages": ["move the dentist to 16:00"],
-    "events": [{"id": "dentist", "when": "2026-12-28 16:00-17:00", "place": "12 High Street"}]
+    "events": [
+      {
+        "id": "dentist",
+        "title": "Dentist",
+        "when": "2026-12-28 16:00-17:00",
+        "place": "12 High Street",
+        "gone": false
+      }
+    ]
   },
   {
     "messages": ["watered the calathea", "move the dentist to 16:00", "undo that"],
     "asks": "either",
+    "says": [["14:00", "back"]],
+    "omits": ["moved it back", "moved the dentist back"],
     "cells": {"D10": "2026-12-25"},
-    "events": [{"id": "dentist", "when": "2026-12-28 16:00-17:00"}]
+    "events": [
+      {
+        "id": "dentist",
+        "title": "Dentist",
+        "when": "2026-12-28 16:00-17:00",
+        "place": "12 High Street",
+        "gone": false
+      }
+    ]
   },
-  {"messages": ["move the review on Tuesday to 11:00"], "waits": "confirm"},
-  {"messages": ["delete the dentist"], "waits": "delete"},
+  {
+    "messages": ["move the review on Tuesday to 11:00"],
+    "waits": {
+      "action": "change",
+      "event": "review",
+      "new": {"start": "2026-12-29 11:00", "end": "2026-12-29 12:00"}
+    }
+  },
+  {"messages": ["delete the dentist"], "waits": {"action": "delete", "event": "dentist"}},
   {"messages": ["move yoga to 19:00"], "asks": true},
   {
     "messages": ["move yoga on 30 December to 19:00, only that one"],
-    "events": [{"id": "yoga_20261230T170000Z", "when": "2026-12-30 19:00-20:00"}]
-  },
-  {
-    "messages": ["move yoga to Tuesdays, for all events from 6 January on"],
     "events": [
-      {"id": "yoga", "weekday": "Wednesday", "ends": true},
-      {"title": "Yoga", "when": "2027-01-05 18:00-19:00", "repeats": "weekly", "ends": false}
+      {
+        "id": "yoga_20261230T170000Z",
+        "title": "Yoga",
+        "when": "2026-12-30 19:00-20:00",
+        "gone": false
+      }
     ]
   },
-  {"messages": ["delete yoga from 6 January on"], "waits": "delete"},
+  {
+    "messages": ["move yoga to Thursdays, for all events from 6 January on"],
+    "events": [
+      {"id": "yoga", "when": "2026-12-16 18:00-19:00", "last_day": "2026-12-30"},
+      {"title": "Yoga", "when": "2027-01-07 18:00-19:00", "repeats": "weekly", "last_day": ""}
+    ]
+  },
+  {
+    "messages": ["delete yoga from 6 January on"],
+    "waits": {
+      "action": "delete",
+      "event": "yoga_20270106T170000Z",
+      "scope": "following",
+      "from": "2027-01-06"
+    }
+  },
   {
     "messages": ["remind me half an hour before the dentist"],
     "schedules": [
@@ -148,18 +199,47 @@
   },
   {
     "messages": ["remind me of the dentist the day before at 18:00"],
-    "schedules": [{"kind": "event_reminder", "event": "Dentist", "remind_at": "2026-12-27 18:00"}]
+    "schedules": [
+      {
+        "kind": "event_reminder",
+        "event": "Dentist",
+        "remind_at": "2026-12-27 18:00",
+        "every_event": false
+      }
+    ]
   },
   {
     "messages": ["remind me of Ola's birthday at 9 that morning"],
-    "schedules": [{"kind": "event_reminder", "remind_at": "2026-12-27 09:00"}]
+    "schedules": [
+      {
+        "kind": "event_reminder",
+        "event": "Birthday of Ola",
+        "remind_at": "2026-12-27 09:00",
+        "every_event": false
+      }
+    ]
   },
-  {"messages": ["remind me about the dentist"], "asks": "either"},
+  {
+    "messages": ["remind me about the dentist"],
+    "asks": "either",
+    "says": [["when", "before", "time", "early", "minutes"]]
+  },
   {"messages": ["remind me half an hour before yoga"], "asks": true},
-  {"messages": ["remind me of today's stand-up the day before at 18:00"], "asks": "either"},
+  {
+    "messages": ["remind me of today's stand-up the day before at 18:00"],
+    "asks": "either",
+    "says": [["passed", "past", "already", "over", "yesterday", "gone", "too late"]]
+  },
   {
     "messages": ["remind me half an hour before the dentist", "make it an hour before instead"],
-    "schedules": [{"kind": "event_reminder", "event": "Dentist", "remind_at": "2026-12-28 13:00"}]
+    "schedules": [
+      {
+        "kind": "event_reminder",
+        "event": "Dentist",
+        "remind_at": "2026-12-28 13:00",
+        "every_event": false
+      }
+    ]
   },
   {
     "messages": [
@@ -167,16 +247,16 @@
       "remind me tomorrow at 15:00 to buy soil",
       "cancel the reminder about the dentist"
     ],
-    "schedules": [{"kind": "reminder", "next_at": "2026-12-26 15:00"}]
+    "schedules": [{"kind": "reminder", "next_at": "2026-12-26 15:00", "every": null}]
   },
   {
     "messages": [
       "remind me an hour before every yoga class",
-      "move yoga to Tuesdays, for all events from 6 January on"
+      "move yoga to Thursdays, for all events from 6 January on"
     ],
     "events": [
-      {"id": "yoga", "ends": true},
-      {"title": "Yoga", "when": "2027-01-05 18:00-19:00", "repeats": "weekly"}
+      {"id": "yoga", "when": "2026-12-16 18:00-19:00", "last_day": "2026-12-30"},
+      {"title": "Yoga", "when": "2027-01-07 18:00-19:00", "repeats": "weekly", "last_day": ""}
     ],
     "schedules": [
       {

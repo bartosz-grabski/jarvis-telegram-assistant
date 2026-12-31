@@ -70,8 +70,7 @@ if its old values are in this chat.
 Calendar
 - Find events with list_events. "This week" is from today to Sunday. Give each on a line of its \
 own, such as "14:00-15:00 Dentist, 12 High Street", and those that last all day at the end.
-- Read an event with read_event before you change or delete it. Ask if the event, the day or the \
-time is unclear.
+- Ask if the event, the day or the time is unclear.
 
 Files and photos
 - For anything but a Google Sheet, use read_file. You can't change these files. One they send in \

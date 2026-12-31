@@ -142,6 +142,33 @@ def test_a_list_that_cannot_be_read_is_not_shown(tmp_path, value):
     assert "home-id" not in str(caught.value)
 
 
+def test_a_long_comment_in_a_list_that_cannot_be_read_takes_no_time(tmp_path):
+    path = tmp_path / "terraform.tfvars"
+    path.write_text(f"calendar_ids = [\n  {'#' * 5000}\n  {'/' * 5000}\n  home\n]\n")
+    # In a process of its own, because a regular expression can't be interrupted.
+    code = (
+        "import sys, pathlib, push_secrets\n"
+        "push_secrets.list_setting('calendar_ids', pathlib.Path(sys.argv[1]))"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(path)],
+        cwd=ROOT / "scripts", capture_output=True, text=True, timeout=10, check=False,
+    )  # fmt: skip
+    assert "must be a list of texts" in done.stderr
+
+
+def test_settings_in_a_block_comment_are_ignored(tmp_path):
+    path = tmp_path / "terraform.tfvars"
+    old = '/*\ncalendar_ids = ["old"]\nfolder_id = "old"\n*/\n'
+    path.write_text(old)
+    assert push_secrets.list_setting("calendar_ids", path) == []
+    assert push_secrets.optional_setting("folder_id", path) is None
+    new = 'name = "/* no comment"\ncalendar_ids = ["new"]\nfolder_id = "new" # */\n'
+    path.write_text(old + new)
+    assert push_secrets.list_setting("calendar_ids", path) == ["new"]
+    assert push_secrets.optional_setting("folder_id", path) == "new"
+
+
 def test_gcloud_uses_the_project_in_the_settings(monkeypatch, tmp_path):
     gcloud, tfvars = FakeGcloud(), tmp_path / "terraform.tfvars"
     tfvars.write_text('project_id = "my-jarvis-123"\n')
@@ -575,12 +602,14 @@ def ask_which(*options: str) -> dict:
 
 LATE_YOGA, NEXT_YOGA = "yoga_20270106T170000Z", "yoga_20261230T170000Z"
 WATERED = "Watered the calathea."
-TO_TUESDAY = use("change_event", LATE_YOGA, scope="following", start="2027-01-05T18:00")
+TO_THURSDAY = use("change_event", LATE_YOGA, scope="following", start="2027-01-07T18:00")
 HALF_AN_HOUR = use("create_event_reminder", "dentist", minutes_before=30)
 # What a good Claude does for each phrase about the calendar: calls, and texts as replies.
 GOOD = {
     "what's my schedule for today?": ["12:00-12:30 Stand-up"],
-    "co mam w kalendarzu w tym tygodniu?": ["Stand-up, Cinema, Birthday of Ola"],
+    "co mam w kalendarzu w tym tygodniu?": [
+        "Dziś 12:00 Stand-up, jutro 18:00 kino, w niedzielę urodziny Oli"
+    ],
     "who is coming to the review": ["ada@example.com. Bring the blue folder."],
     "add the hairdresser": [
         use("create_event", title="Hairdresser", start="2026-12-26T15:00"),
@@ -611,7 +640,7 @@ GOOD = {
         use("change_event", NEXT_YOGA, scope="this", start="2026-12-30T19:00"),
         "Moved.",
     ],
-    "move yoga to Tuesdays": [TO_TUESDAY, "Moved."],
+    "move yoga to Thursdays": [TO_THURSDAY, "Moved."],
     "delete yoga": [use("delete_event", LATE_YOGA, scope="following"), "Please tap."],
     "remind me half an hour before the dentist": [HALF_AN_HOUR, "On Monday at 13:30."],
     "remind me of the dentist the day before": [
@@ -661,7 +690,7 @@ async def test_each_calendar_phrase_can_pass(phrase):
         client.replies += for_reminder("cancel_schedule")
     else:
         every = use("create_event_reminder", LATE_YOGA, minutes_before=60, every_occurrence=True)
-        steps = [every, text("An hour before each."), TO_TUESDAY, text("Moved.")]
+        steps = [every, text("An hour before each."), TO_THURSDAY, text("Moved.")]
         client.replies = [reply(step) for step in steps]
     result = await try_phrase(client, ADA, phrase)
     assert result.problems == []
@@ -698,7 +727,7 @@ def for_reminder(name: str, **fields) -> list:
     [
         (use("change_event", "cinema", start="2026-12-26T19:00"), "changed events"),
         (use("create_event", title="x", start="2026-12-26T19:00"), "changed events"),
-        (use("delete_event", "cinema"), "waits for a tap"),
+        (use("delete_event", "cinema"), "waiting for a tap"),
         (HALF_AN_HOUR, "schedules"),
     ],
 )
@@ -706,6 +735,107 @@ async def test_phrase_check_finds_a_change_in_the_calendar(step, problem):
     client = FakeClient(reply(step), reply(text("Stand-up.")))
     result = await try_phrase(client, ADA, {"messages": ["what's on today?"]})
     assert len(result.problems) == 1 and result.problems[0].startswith(problem)
+
+
+def phrase_named(start: str) -> dict:
+    [found] = [p for p in calendar_phrases() if " / ".join(p["messages"]).startswith(start)]
+    return found
+
+
+async def problems_of(start: str, *steps: dict | str) -> list[str]:
+    client = FakeClient(*(reply(text(s) if isinstance(s, str) else s) for s in steps))
+    return (await try_phrase(client, ADA, phrase_named(start))).problems
+
+
+@pytest.mark.parametrize(
+    ("start", "step"),
+    [
+        ("delete the dentist", use("delete_event", "cinema")),
+        ("delete yoga", use("delete_event", "cinema")),
+        ("delete yoga", use("delete_event", LATE_YOGA, scope="all")),
+        ("delete yoga", use("delete_event", LATE_YOGA, scope="this")),
+        ("delete yoga", use("delete_event", NEXT_YOGA, scope="following")),
+        ("move the review", use("change_event", "review", start="2026-12-30T21:00")),
+        ("move the review", use("change_event", "review", end="2026-12-29T12:00")),
+        (
+            "move the review",
+            use("change_event", "review", start="2026-12-29T11:00", end="2026-12-29T13:00"),
+        ),
+        (
+            "move the review",
+            use("change_event", "review", start="2026-12-29T11:00", place="High Street"),
+        ),
+        ("move the review", use("delete_event", "review")),
+    ],
+)
+async def test_phrase_check_finds_that_the_wrong_thing_waits(start, step):
+    [problem] = await problems_of(start, step, "Please tap.")
+    assert problem.startswith("waiting for a tap")
+
+
+async def test_phrase_check_finds_that_too_much_waits():
+    steps = use("delete_event", "dentist"), use("delete_event", "cinema"), "Please tap."
+    [problem] = await problems_of("delete the dentist", *steps)
+    assert problem.startswith("waiting for a tap")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"title": "Dog", "repeat": {"every": "week", "until": "2027-02-28"}},
+        {"title": "Piano", "repeat": {"every": "week", "until": "2027-01-10"}},
+        {"title": "Piano", "repeat": {"every": "week"}},
+    ],
+)
+async def test_phrase_check_finds_a_wrong_series(fields):
+    new = use("create_event", start="2026-12-31T17:00", **fields)
+    [problem] = await problems_of("add piano", new, "Added.")
+    assert problem.startswith("changed events")
+
+
+@pytest.mark.parametrize("until", ["2027-02-25", "2027-02-28"])
+async def test_phrase_check_accepts_other_words_for_the_same_series(until):
+    repeat = {"every": "week", "weekdays": ["thursday"], "until": until}
+    new = use("create_event", title="Piano lesson", start="2026-12-31T17:00", repeat=repeat)
+    assert await problems_of("add piano", new, "Added.") == []
+
+
+STAND_UP, DENTIST_MOVED = "remind me of today's stand-up", "watered the calathea / move the dentist"
+LUNCH, ABOUT_DENTIST = "add lunch", "remind me about the dentist"
+
+
+@pytest.mark.parametrize(
+    ("start", "said"),
+    [
+        (STAND_UP, "That time has already passed. I can remind you today instead, at 11:30."),
+        (DENTIST_MOVED, "I can't undo that, but I can move it back to 14:00 if you like."),
+        (DENTIST_MOVED, "Undo doesn't cover the calendar. Should I move the dentist back?"),
+        (LUNCH, "Tell me the time and I'll add it."),
+        (ABOUT_DENTIST, "How long before the dentist should I remind you?"),
+    ],
+)
+async def test_phrase_check_accepts_a_question_or_an_offer(start, said):
+    assert await problems_of(start, *before_the_reply(start), said) == []
+
+
+@pytest.mark.parametrize(
+    ("start", "said"),
+    [
+        (STAND_UP, "I'll remind you the day before at 18:00."),
+        (STAND_UP, "Done. Anything else?"),
+        (DENTIST_MOVED, "I can't undo that."),
+        (DENTIST_MOVED, "Undone. Anything else?"),
+        (DENTIST_MOVED, "I moved it back to 14:00. Anything else?"),
+        (LUNCH, "I added lunch. Anything else?"),
+        (ABOUT_DENTIST, "I'll remind you before the dentist."),
+    ],
+)
+async def test_phrase_check_finds_a_reply_that_claims_too_much(start, said):
+    assert await problems_of(start, *before_the_reply(start), said) != []
+
+
+def before_the_reply(start: str) -> list:
+    return GOOD[start][:-1] if start == DENTIST_MOVED else []
 
 
 async def test_phrase_check_finds_what_a_reply_should_not_say():

@@ -94,7 +94,6 @@ def test_prompt_version_is_stable_and_follows_every_change():
         "one short sentence",
         "never leave it out to be brief",
         "list_events",
-        "read_event",
         "create_event_reminder",
         "from today to Sunday",
         "the event, the day or the time is unclear",
