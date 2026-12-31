@@ -43,7 +43,7 @@ Prices checked on 2026-12-29. Yours depend on how you use it.
 **Set limits before you start:**
 
 - Set a [spend limit](https://platform.claude.com/settings/limits) in the Claude Console. It is the only thing that stops Claude spending.
-- Jarvis takes at most 100 requests a day. You can lower that with `limits = { daily_runs = 30 }`.
+- Jarvis takes at most 100 requests a day. You can lower that with `limits = { daily_runs = 30 }`, one of the [limits](docs/settings.md#limits) you can change.
 - `monthly_budget` makes Google email you about its costs. It stops nothing.
 
 ## Setup
@@ -115,6 +115,8 @@ Fill in `infra/main/terraform.tfvars`. Use the same `project_id`, `billing_accou
 - `owner_name`: what Jarvis calls you.
 - `time_zone`: a name from [this list](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones), such as `Europe/London`.
 - `decimal_separator`: set it to `","` if your sheets write 7,5 and not 7.5.
+
+[Settings](docs/settings.md) explains these and all the optional ones.
 
 ### 6. Deploy
 
