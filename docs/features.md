@@ -44,11 +44,11 @@ Jarvis records every change it makes to a sheet. Undo takes back the latest one,
 
 **Settings and limits:** None.
 
-**It can't:** remove a tab or a sheet that it made, or undo a change if the cells have changed since. Reminders and remembered facts aren't covered: ask Jarvis to change them.
+**It can't:** remove a tab or a sheet that it made, or undo a change if the cells have changed since. Calendar events, reminders and remembered facts aren't covered: ask Jarvis to change them. If the old values of an event are still in the chat, it can change the event back.
 
 ## Files and photos
 
-Jarvis answers questions about files that you send in the chat or keep in the folder: photos, PDFs, text files, Google Docs and Slides, and Word, Excel and PowerPoint files. Pictures can be JPEG, PNG, WebP or GIF, and Office files docx, xlsx or pptx. It can save something from a file to a sheet, or set a reminder from it, if you ask.
+Jarvis answers questions about files that you send in the chat or keep in the folder: photos, PDFs, text files, Google Docs and Slides, and Word, Excel and PowerPoint files. Pictures can be JPEG, PNG, WebP or GIF, and Office files docx, xlsx or pptx. It can save something from a file to a sheet or your calendar, or set a reminder from it, if you ask.
 
 **Try it:** a photo of a receipt with "How much was the soil?"
 
@@ -125,7 +125,7 @@ Three things wait for a tap on a button:
 
 - **Deleting an event.** Jarvis shows its title, time and calendar, and how much of a repeating event goes. For this and following events, it lists those that you moved by hand to the other side of that date: what counts is the date they were planned for. It says so if the series is too long to check all of it for guests or events changed by hand. The buttons are **Delete** and **Keep**.
 - **Changing an event with guests.** Jarvis shows the old and new values and who will be emailed, with **Confirm** and **Cancel**.
-- **Changing a series that could lose something.** If the series moves or is split, events that you changed one by one can lose their own time, text, colour, video link and files, and ones that you cancelled can come back. Jarvis lists up to 5 of them and the number of the rest, or says that the series is too long to check all of it. A video link or files aren't copied to a new series. If you moved an event by hand to the other side of the date where the series is split, Jarvis lists it, because what counts is the date it was planned for. **Confirm** and **Cancel** work as above.
+- **Changing a series that could lose something.** If the series moves or is split, events that you changed one by one can lose their own time, text, colour, video link and files, and ones that you cancelled can come back. Jarvis lists up to 5 of them and the number of the rest, or says that the series is too long to check all of it. A video link or files aren't copied to a new series. If you moved an event by hand to the other side of the date where the series is split, Jarvis lists it, because what counts is the date it was planned for. The buttons are **Confirm** and **Cancel**.
 
 Until you tap, nothing changes and nobody is emailed. Then Jarvis reads the event again, and does nothing if it, or what could be lost, changed since the message. If the event has guests, it asks Google to email all of them, also about a deletion, and says so if it can't confirm that. An event whose only guest is you counts as having none. If Google is busy and nothing was sent, you can tap the button again.
 
@@ -164,11 +164,34 @@ Before a change to an event with guests:
 
         terraform -chdir=infra/bootstrap output assistant_email
 
-2. In Google Calendar on a computer, open the calendar's **Settings and sharing**, and share it with that address as **Make changes and see event details**. The similar permission "Make changes (see private events as free/busy)" hides the details of private events. A work account may not allow sharing outside the organisation.
-3. Copy the calendar's ID from the same settings page.
-4. Set `calendar_ids = ["YOUR_CALENDAR_ID"]` in `infra/main/terraform.tfvars`. For more calendars, separate their IDs with commas.
-5. Run `uv run python scripts/deploy.py`.
-6. Ask "What's my schedule for today?".
+2. Open [Google Calendar](https://calendar.google.com) on a computer. On the left, under **My calendars**, point at the calendar, click **More** (three dots), then **Settings and sharing**.
+3. Under **Shared with**, click **Add people and groups**. Enter the bot's address, choose the permission **Make changes and see event details**, and click **Send**. The bot doesn't have to accept anything. Don't take the similar "Make changes (see private events as free/busy)", because it hides your private events.
+4. On the same page, click **Integrate calendar** and copy the **Calendar ID**. For your main calendar, it is usually your own email address. For others, it is a long text that ends in `@group.calendar.google.com`.
+5. In `infra/main/terraform.tfvars`, add this line with your ID, in quotes and square brackets:
+
+        calendar_ids = ["YOUR_CALENDAR_ID"]
+
+   For more calendars, share each one, and separate the IDs with commas. New events go in the first.
+6. Run `uv run python scripts/deploy.py`. It also switches on the Google Calendar service in your project.
+7. Ask Jarvis "What's my schedule for today?".
+
+To turn it off, remove the line and deploy. Then stop sharing the calendar under **Shared with**.
+
+**If it doesn't work:**
+
+| What you see | Why, and what to do |
+|---|---|
+| "The calendar isn't set up yet" | `calendar_ids` is empty, or wasn't deployed yet. Do steps 5 and 6 |
+| "I can't open calendar 1 in the settings" | The number is the calendar's place in `calendar_ids`. It isn't shared with the bot, or the ID is wrong. The message names the address to share it with. Do steps 3 and 4 again. If you changed only the sharing, you don't have to deploy, but it can take a few minutes |
+| Questions work, but a change gives that same message | The permission only allows reading. Choose **Make changes and see event details** |
+| Jarvis sees only that you are busy, or misses private events | The permission hides them. Choose **Make changes and see event details** |
+| "The Google Calendar service isn't switched on in the bot's project" | Deploying switches it on. If you just did, wait a few minutes. Otherwise run `deploy.py` again |
+| Google doesn't let you share the calendar, or choose that permission | With a work or school account, the administrator decides what can be shared outside the organisation. Ask them, or use a calendar of a personal account |
+| A calendar is missing from the answers, or new events go in the wrong one | Check that its ID is in `calendar_ids`, and which is first. A change works only after you deploy |
+
+To check the access without your own events, make a new, empty calendar, share it in the same way, and run `uv run python scripts/calendar_access_test.py --calendar YOUR_CALENDAR_ID`. It says what the bot can do there, and deletes what it makes. This needs the service from step 6 and the sign-ins from [the setup](../README.md#2-get-the-code-and-sign-in).
+
+**Your data:** Claude gets the events that it reads to answer you, with their details and guests. Reminders and what Jarvis asks you about events go through Telegram. Your Google Cloud project keeps the chats, and for each event reminder the IDs of the calendar and event, the title, the place and the times. It also keeps sent reminders, for their buttons, and changes that waited for a tap, with the event's title and the new values. Nothing deletes the chats, the sent reminders or these changes by itself.
 
 **Settings and limits:** `calendar_ids`, and `time_zone` for all times, whatever zone the calendar uses. `limits.calendar_days` and `limits.calendar_events` limit one listing. Jarvis says so if a list was cut off. `limits.calendar_events` is also how many events of a series are checked before it is moved or split. `limits.approval_hours` is how long the buttons work, also those of an event reminder.
 

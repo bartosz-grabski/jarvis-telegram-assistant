@@ -841,9 +841,9 @@ async def test_a_deletion_lists_events_on_the_other_side_of_the_split(world):
     text = await world.ask("delete_event", THIRD, "following")
     assert text.splitlines()[1:] == [
         "Class, from 2027-01-18 14:00-15:00",
-        "These are now dated before that, but go too:",
+        "These are now dated before 2027-01-18 14:00, but go too:",
         "- 2027-01-05 14:00-15:00, moved from 2027-01-25 14:00",
-        "These are now dated after that, but stay as they are:",
+        "These are now dated after 2027-01-18 14:00, but stay as they are:",
         "- 2027-01-27 14:00-15:00, moved from 2027-01-11 14:00",
     ]
     request = await world.claim()
@@ -853,6 +853,13 @@ async def test_a_deletion_lists_events_on_the_other_side_of_the_split(world):
     assert (await world.calendars.outcome(request)).endswith(
         f"is gone from the calendar. {BY_PLAN}"
     )
+
+
+async def test_the_split_of_an_all_day_series_is_named_by_its_day(world):
+    world.add_all_day()
+    world.edit("s_20270107", start={"date": "2027-01-02"}, end={"date": "2027-01-03"})
+    text = await world.ask("delete_event", "s_20270106", "following")
+    assert "These are now dated before 2027-01-06, but go too:" in text
 
 
 @pytest.mark.parametrize("id", [SECOND, FOURTH])
@@ -870,7 +877,7 @@ async def test_an_event_moved_past_a_split_stays_and_needs_a_tap_to_change(world
     world.add()
     world.move(SECOND, "2027-01-27T14:00", "2027-01-27T15:00")
     text = await world.ask("change_event", THIRD, "following", title="Course")
-    assert "These are now dated after that, but stay as they are:" in text
+    assert "These are now dated after 2027-01-18 14:00, but stay as they are:" in text
     assert "- 2027-01-27 14:00-15:00, moved from 2027-01-11 14:00" in text
     assert "one by one" not in text  # That one loses nothing.
     assert await world.tap() == f"Changed Class from 2027-01-18 on. {BY_PLAN}"

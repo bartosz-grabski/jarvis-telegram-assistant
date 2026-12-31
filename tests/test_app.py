@@ -271,6 +271,15 @@ async def test_public_pages(world):
         'href="https://myaccount.google.com/permissions"',
     ):
         assert words in privacy
+    assert "Google Calendar" in home
+    for words in (
+        "events in the calendars that its user shares",
+        "title, place and times",
+        "Google emails the guests",
+        "aren't deleted automatically",
+        "stop sharing",
+    ):
+        assert words in " ".join(privacy.split())
 
 
 # Messages

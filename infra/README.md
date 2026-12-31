@@ -61,14 +61,19 @@ Afterwards, check that the new version runs, and look for problems in its logs:
     gcloud run services describe jarvis-bot --region=REGION --project=PROJECT_ID --format='value(status.latestCreatedRevisionName,status.latestReadyRevisionName)'
     gcloud logging read 'resource.labels.service_name="jarvis-bot" AND severity>=WARNING' --project=PROJECT_ID --freshness=15m --limit=20 --format='value(timestamp,severity,jsonPayload.message)'
 
-Then ask it one question that only reads. The answer arrives in Telegram, and the script checks that no sheet changed:
+Then ask it one question that only reads. The answer arrives in Telegram, and the script checks that no sheet and no event in the calendars of `calendar_ids` changed. If you edit one yourself in the meantime, it says so too:
 
     uv run python scripts/ask_live.py
+    uv run python scripts/ask_live.py --question "What's my schedule for today?"
 
 To see which commit is live, find the tag of its image:
 
     IMAGE="$(gcloud run services describe jarvis-bot --region=REGION --project=PROJECT_ID --format='value(spec.template.spec.containers[0].image)')"
     gcloud artifacts docker images list "${IMAGE%@*}" --include-tags --filter="version=${IMAGE#*@}" --format='value(tags)'
+
+## Turning on the calendar in an existing deployment
+
+[Features](../docs/features.md#google-calendar) has the steps: share the calendar with the bot's address, set `calendar_ids` in `main/terraform.tfvars`, and deploy. `bootstrap/` doesn't need to be applied again. The first plan with a version that has the calendar also switches on the service `calendar-json.googleapis.com` and gives Cloud Run the calendar IDs and the bot's address.
 
 ## If Terraform says that the state is locked
 
@@ -77,6 +82,13 @@ A deployment is running somewhere, or one was cut off, for example when the comp
     terraform -chdir=infra/main force-unlock LOCK_ID
 
 ## Going back to an earlier version
+
+**First delete all event reminders if the earlier version doesn't have them.** It can't read them, and while there is one, no reminder and no sheet check is sent.
+
+- Ask Jarvis "Cancel all reminders about calendar events", then "Which reminders do I have?" to check. Those that were already sent stay in the list until the event starts, and must go too. Don't tap **Snooze** on an old one afterwards, because that makes a new one.
+- If Jarvis doesn't answer any more, open Firestore in the Google Cloud console, and delete the documents in the collection `schedules` whose `kind` is `event_reminder`.
+
+If you forgot, reminders start again within minutes after you delete them there.
 
 1. Find the earlier image. This lists the versions that were deployed, newest first. The `# previous:` lines in `main/terraform.tfvars` can also name images that never ran.
 

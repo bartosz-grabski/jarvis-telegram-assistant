@@ -496,6 +496,7 @@ class FakeCalendar:
         singleEvents: bool = False,
         orderBy: str = "",
         showDeleted: bool = False,
+        fields: str = "",  # ignored: everything is given
         **page: Any,
     ) -> dict:
         found = [e for id, e in self.events_by_id.items() if self._belongs(id, calendar)]

@@ -77,5 +77,9 @@ async def test_claude_reads_it_only_when_asked():
     assert "read_help" in system_prompt(ADA) and HELP not in system_prompt(ADA)
 
 
+def test_a_check_that_fails_for_another_reason_is_mentioned():
+    assert "or if something else is wrong" in HELP
+
+
 def test_it_stays_short():
     assert len(HELP) < 6000

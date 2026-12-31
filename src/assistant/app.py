@@ -53,8 +53,8 @@ HOME = PAGE.format(
     body="""\
 <h1>Jarvis</h1>
 <p>Jarvis is a private assistant for one person. In a Telegram chat, it keeps that person's Google
-Sheets up to date, creates new sheets when asked, and sends reminders. It is not open to other
-users.</p>
+Sheets up to date, creates new sheets when asked, reads and changes events in Google Calendar, and
+sends reminders. It is not open to other users.</p>
 <p>It asks for a Google sign-in only to create sheets in its user's Google Drive. With that
 sign-in, it can only create files, and edit the files it created.</p>
 <p><a href="/privacy">Privacy policy</a></p>""",
@@ -67,19 +67,28 @@ PRIVACY = PAGE.format(
 <h2>Google data</h2>
 <p>With the Google sign-in, Jarvis can only create files, and edit the files it created that way.
 The sign-in gives no access to anything else in Google Drive. Jarvis can also read and edit the
-files in a folder that its user shares with its own Google account.</p>
+files in a folder, and the events in the calendars that its user shares with its own Google
+account.</p>
 <h2>How data is used</h2>
-<p>Messages and file contents are used only to answer the user, update files and send reminders.
-They are processed by:</p>
+<p>Messages, file contents and events are used only to answer the user, update files and calendars,
+and send reminders. They are processed by:</p>
 <ul>
-<li>Anthropic's Claude, which works out what to do and writes the answers;</li>
-<li>Google Cloud, which runs Jarvis and stores its chats, reminders, notes and log of edits;</li>
-<li>Telegram, which carries the messages.</li>
+<li>Anthropic's Claude, which works out what to do and writes the answers. It gets the
+messages, and the parts of files and the events that are read to answer them;</li>
+<li>Google Cloud, which runs Jarvis and stores its chats, reminders, notes, log of edits, and the
+changes that it asks about with buttons. For a reminder about an event, it stores the IDs of the
+event and its calendar, and the title, place and times. For a change to an event, it stores those
+IDs, the title and the new values;</li>
+<li>Telegram, which carries the messages, also reminders and questions about events.</li>
 </ul>
+<p>Chats, sent reminders and the changes it asked about aren't deleted automatically.</p>
+<p>If the user confirms a change to an event with guests, or its deletion, Google emails the guests.
+</p>
 <p>Nothing is sold, or shared for advertising.</p>
 <h2>Ending access</h2>
 <p>The sign-in can be revoked at any time at
-<a href="https://myaccount.google.com/permissions">https://myaccount.google.com/permissions</a>.</p>
+<a href="https://myaccount.google.com/permissions">https://myaccount.google.com/permissions</a>. In
+Google Drive and Google Calendar, the user can stop sharing the folder and the calendars.</p>
 <p><a href="/">About Jarvis</a></p>""",
 )
 

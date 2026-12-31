@@ -6,8 +6,10 @@ from pathlib import Path
 
 import pytest
 
+from assistant.calendars import NOT_SET_UP, SERVICE_OFF
 from assistant.config import INSTRUCTION_LETTERS, Limits
 from assistant.contents import MAX_TEXT
+from assistant.event_tools import MOST_DAYS, MOST_MINUTES
 from assistant.sheets import MAX_COLUMNS, MAX_ROWS
 from assistant.tools import build_registry
 
@@ -79,6 +81,22 @@ def sections(text: str) -> dict[str, str]:
     """The text under each second-level heading."""
     parts = re.split(r"^## (.+)$", text, flags=re.MULTILINE)
     return dict(zip(parts[1::2], parts[2::2], strict=True))
+
+
+def test_the_calendar_guide_quotes_what_jarvis_says():
+    """Someone who looks for the message finds what to do."""
+    calendar = sections(FEATURES)["Google Calendar"]
+    closed = "I can't open calendar 1 in the settings"
+    said = (ROOT / "src" / "assistant" / "calendars.py").read_text(encoding="utf-8")
+    assert closed.replace("1", "{number}") in said
+    for words in (NOT_SET_UP.partition(".")[0], SERVICE_OFF.rstrip("."), closed):
+        assert f'"{words}"' in calendar
+
+
+def test_the_guide_names_the_reminder_limits():
+    calendar = sections(FEATURES)["Google Calendar"]
+    assert f"up to {MOST_MINUTES // (7 * 24 * 60)} weeks before" in calendar
+    assert f"up to {MOST_DAYS} days before" in calendar
 
 
 def test_every_tool_has_a_section():

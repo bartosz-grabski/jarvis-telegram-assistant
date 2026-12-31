@@ -1,6 +1,6 @@
 # Jarvis
 
-A Telegram assistant for one person. It keeps your Google Sheets up to date and sends reminders. You run your own copy in your own Google Cloud project, with your own Claude key.
+A Telegram assistant for one person. It keeps your Google Sheets and Google Calendar up to date and sends reminders. You run your own copy in your own Google Cloud project, with your own Claude key.
 
 > **You:** watered the calathea
 > **Jarvis:** Watered the calathea.
@@ -10,6 +10,9 @@ A Telegram assistant for one person. It keeps your Google Sheets up to date and 
 >
 > **You:** *(photo of a receipt)* how much was the soil?
 > **Jarvis:** 25.00.
+>
+> **You:** remind me half an hour before the dentist
+> **Jarvis:** I'll remind you on Monday at 13:30.
 
 **It can**
 
@@ -17,12 +20,14 @@ A Telegram assistant for one person. It keeps your Google Sheets up to date and 
 - ask when something is unclear, and ask before it touches a formula;
 - read photos, PDFs, text files, Google Docs and Slides, and Word, Excel and PowerPoint files, up to 10 MB and 50 PDF pages;
 - send reminders, and check sheets for dates that are due;
+- answer questions about your Google Calendar, and create, change and delete events, also repeating ones (optional setup). It asks before it deletes an event or changes one with guests;
+- remind you about an event, or every event of a series. The reminder moves with the event;
 - create new sheets, after you approve them (optional setup);
 - explain how it works, if you ask it.
 
 [Features](docs/features.md) explains each of these, how to set it up and what it can't do.
 
-**It can't** read voice notes or videos, search the web, run scheduled tasks that need judgement, delete or share files, or reach anything outside the folder.
+**It can't** read voice notes or videos, search the web, run scheduled tasks that need judgement, delete or share files, invite guests to events, undo changes to events, or reach files outside the folder and calendars that you didn't share with it.
 
 This is a personal project, shared as it is. There is no promised support.
 
@@ -39,7 +44,7 @@ It helps to have used Google Cloud before. You fill in settings, but don't need 
 
 Prices checked on 2026-12-29. Yours depend on how you use it.
 
-- **Claude:** about $0.06 for a request in a new chat, measured on this project's test phrases. Long chats and big files cost more. Claude Opus 5.6 costs $4 per million tokens in and $20 out. Reminders and most buttons don't use Claude.
+- **Claude:** about $0.06 for a request in a new chat, measured on this project's test phrases before it could use the calendar. The calendar's tools should add about $0.02 to that, also if you don't use it. Long chats and big files cost more. Claude Opus 5.6 costs $4 per million tokens in and $20 out. Reminders and most buttons don't use Claude.
 - **Google Cloud:** close to nothing for one person, because the usage should fit in the free allowances of Cloud Run, Firestore, Cloud Tasks and Cloud Scheduler. Stored container images cost about $0.10 per GB a month above the first 0.5 GB. Google plans to charge for alerts from September 2027 at the earliest.
 
 **Set limits before you start:**
@@ -135,15 +140,16 @@ Send your bot "Which files can you see?". If it lists the sheets in your folder,
 ## Optional
 
 - **Your own instructions** tell Jarvis how your sheets work, and what you mean by short messages. See [Personal instructions](docs/features.md#personal-instructions).
+- **Google Calendar** needs a calendar that you share with the bot, and one setting. See [Google Calendar](docs/features.md#google-calendar).
 - **Creating sheets from the chat** needs a Google sign-in of yours. See [Creating sheets](docs/features.md#creating-sheets).
 - **Limits**, such as the number of requests a day, can be changed. See [Settings](docs/settings.md#limits).
 
 ## Your data
 
-- **Jarvis can reach** the shared folder, its own database, and its own keys. If you set up creating sheets, it can also create files in your Drive, and edit the ones it made.
-- **Google Cloud**, in your project, keeps the chats, reminders, remembered facts and the record of edits. The logs hold no messages or file contents.
-- **Anthropic** receives your messages, your instructions, and the parts of files that Claude reads.
-- **Telegram** carries the messages. Chats with bots are not end-to-end encrypted.
+- **Jarvis can reach** the shared folder, the calendars that you share with it and list in `calendar_ids`, its own database, and its own keys. If you set up creating sheets, it can also create files in your Drive, and edit the ones it made.
+- **Google Cloud**, in your project, keeps the chats, reminders, remembered facts, the record of edits, and what Jarvis asked you with buttons. A reminder about an event holds the IDs of the calendar and event, the title, the place and the times. A change or deletion that waited for your tap holds those IDs, the title and any new values. Chats, sent reminders and these questions stay until you delete them in the database: nothing does it by itself. The logs hold no messages, file contents, events or calendar IDs.
+- **Anthropic** receives your messages, your instructions, the parts of files that Claude reads, and the events that it reads, with their details and guests. A reminder that was sent goes along with your next message, so that Claude understands your answer to it.
+- **Telegram** carries the messages, also reminders and questions about events. Chats with bots are not end-to-end encrypted.
 - The service's address is public, because Telegram must reach it. It checks every request, and ignores everybody but you.
 
 ## Updating
@@ -163,6 +169,7 @@ After you change `time_zone`, a repeating reminder comes once more at its old mo
 | The bot doesn't answer at all | `uv run python scripts/set_webhook.py --info` shows Telegram's last error. Check that `CHAT_ID` is your own ID, and `owner_id` in `terraform.tfvars` too |
 | It says that something went wrong | Google emails you the reason. Often the Anthropic credit or spend limit has run out |
 | It sees no files | Share the folder itself with the bot's address, as Editor, and check `folder_id` |
+| It can't open your calendar, or says that it isn't set up | See the table under [Google Calendar](docs/features.md#google-calendar) |
 | It says that creating files isn't set up | See [Creating sheets](docs/features.md#creating-sheets) |
 
 More commands, such as going back to an earlier version, are in [infra/README.md](infra/README.md).
@@ -173,7 +180,7 @@ This deletes the database with it. Google keeps a deleted project for 30 days be
 
     gcloud projects delete PROJECT_ID
 
-Then delete the bot with `/deletebot` in BotFather, delete the key in the Claude Console, and stop sharing the folder. If you set up creating sheets, also remove the sign-in at <https://myaccount.google.com/permissions>.
+Then delete the bot with `/deletebot` in BotFather, delete the key in the Claude Console, and stop sharing the folder and calendars. If you set up creating sheets, also remove the sign-in at <https://myaccount.google.com/permissions>.
 
 ## How it works
 
@@ -197,12 +204,12 @@ A change to a feature or setting also updates [Features](docs/features.md) and [
 |---|---|
 | `deploy.py` | Deploys, the first time and every time after |
 | `check.py` | Runs the checks above |
-| `check_phrases.py` | **Optional, and costs Claude credit** (about $1.40 for all phrases in December 2026). Sends the phrases in `tests/phrases.json` to the real Claude, on made-up sheets in memory, and checks what it changed. Useful after changing the instructions or tools. Nothing runs it by itself |
+| `check_phrases.py` | **Optional, and costs Claude credit** (about $1.40 for 22 phrases in December 2026, and there are more now). Sends the phrases in `tests/phrases.json` to the real Claude, on made-up sheets and a made-up calendar in memory, and checks what it changed. Useful after changing the instructions or tools. Nothing runs it by itself |
 | `prompt_size.py` | Shows how much longer the instructions and tools got. Free, but needs an Anthropic key |
 | `push_secrets.py`, `set_image.py`, `set_webhook.py` | The single steps of `deploy.py` |
-| `ask_live.py` | Asks the deployed bot one question, and checks that no sheet changed |
+| `ask_live.py` | Asks the deployed bot one question, and checks that no sheet or calendar event changed |
 | `authorize_drive.py`, `drive_access_test.py` | Set up and test creating sheets |
-| `calendar_access_test.py` | Checks what the bot can do with a shared Google Calendar, on an empty one made for the test. Jarvis can't use calendars yet |
+| `calendar_access_test.py` | Checks what the bot can do with a shared Google Calendar, on an empty one made for the test. Useful if the calendar doesn't work |
 
 ## Licence
 

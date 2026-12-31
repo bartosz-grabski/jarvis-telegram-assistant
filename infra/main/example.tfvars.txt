@@ -19,6 +19,10 @@ time_zone  = "Europe/London"
 # Optional: lets the bot create sheets. Store a sign-in with scripts/authorize_drive.py first.
 # file_creation_enabled = true
 
+# Optional: calendars shared with the bot's address. New events go in the first. docs/features.md
+# has the steps, under "Google Calendar".
+# calendar_ids = ["YOUR_CALENDAR_ID"]
+
 # scripts/deploy.py adds this line after pushing the image:
 # image = "europe-west1-docker.pkg.dev/my-jarvis-123/jarvis-bot/assistant@sha256:..."
 

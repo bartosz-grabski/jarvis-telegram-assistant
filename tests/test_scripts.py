@@ -12,9 +12,19 @@ import push_secrets
 import pytest
 import set_image
 import set_webhook
-from scripts.check_phrases import OTHER, OTHER_TAB, Metered, try_phrase
+from scripts.check_phrases import (
+    CALENDAR,
+    OTHER,
+    OTHER_TAB,
+    Metered,
+    World,
+    all_events,
+    find_problems,
+    try_phrase,
+)
 
-from tests.fakes import ADA, PLANTS, FakeDrive, FakeSheets
+from assistant.events import from_google, version
+from tests.fakes import ADA, PLANTS, FakeCalendar, FakeDrive, FakeSheets
 from tests.test_agent import FakeClient, call, reply, text
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -100,6 +110,36 @@ def test_setting_is_read_and_missing_one_is_named(tmp_path):
     assert "4242" not in str(caught.value)
     with pytest.raises(push_secrets.ScriptError, match="does not exist"):
         push_secrets.setting("region", tmp_path / "none")
+
+
+@pytest.mark.parametrize(
+    ("text", "ids"),
+    [
+        ("", []),
+        ("calendar_ids = []\n", []),
+        ('# calendar_ids = ["old"]\nother_calendar_ids = ["b"]\n', []),
+        ('calendar_ids = ["a@example.com", "b"] # mine\n', ["a@example.com", "b"]),
+        ('calendar_ids=["en.uk#holiday@example.com"]\n', ["en.uk#holiday@example.com"]),
+        (
+            'region = "x"\n  calendar_ids = [\n    "a", # "old"\n    // the ] of work\n'
+            '    /* "c", */ " b ",\n  ]\nimage = "y"\n',
+            ["a", "b"],
+        ),
+    ],
+)
+def test_a_list_is_read_from_the_settings(tmp_path, text, ids):
+    path = tmp_path / "terraform.tfvars"
+    path.write_text(text)
+    assert push_secrets.list_setting("calendar_ids", path) == ids
+
+
+@pytest.mark.parametrize("value", ['"home-id"', '["home-id"', '["home-id", 5]', '[["home-id"]]'])
+def test_a_list_that_cannot_be_read_is_not_shown(tmp_path, value):
+    path = tmp_path / "terraform.tfvars"
+    path.write_text(f"calendar_ids = {value}\n")
+    with pytest.raises(push_secrets.ScriptError, match="calendar_ids") as caught:
+        push_secrets.list_setting("calendar_ids", path)
+    assert "home-id" not in str(caught.value)
 
 
 def test_gcloud_uses_the_project_in_the_settings(monkeypatch, tmp_path):
@@ -302,6 +342,116 @@ def test_ask_live_reads_every_sheet_in_the_folder_and_below():
     assert before["top"] == after["top"] and before["deep"] != after["deep"]
 
 
+HOME, WORK = "home-id@example.com", "work-id@example.com"
+
+
+def shared_calendars() -> FakeCalendar:
+    calendar = FakeCalendar()
+    calendar.page_size = 1
+    calendar.add(HOME, "secret-1", "2027-01-04", "2027-01-05", summary="Dentist")
+    calendar.add(HOME, "secret-2", "2020-01-04", "2020-01-05", summary="Long ago")
+    calendar.add(WORK, "secret-3", "2027-01-04", "2027-01-05", summary="Review")
+    return calendar
+
+
+def test_ask_live_reads_every_event_and_writes_none():
+    calendar = shared_calendars()
+    before = ask_live.read_events(calendar, [HOME, WORK])
+    assert sum(len(events) for events in before.values()) == 3
+    assert calendar.writes == [] and {name for name, _ in calendar.calls} == {"list"}
+    assert ask_live.read_events(calendar, [HOME, WORK]) == before
+    calendar.events_by_id["secret-2"]["etag"] = "1"
+    assert ask_live.read_events(calendar, [HOME, WORK]) != before
+    assert ask_live.READ_ONLY.endswith("calendar.events.readonly")
+
+
+def test_ask_live_asks_google_only_for_what_it_compares():
+    asked = []
+
+    class Events(FakeCalendar):
+        def list(self, **options):
+            asked.append(options.pop("fields"))
+            return super().list(**options)
+
+    ask_live.read_events(Events(), [HOME])
+    assert asked == ["nextPageToken,items(id,etag)"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda events: events["secret-1"].update(etag="1"),
+        lambda events: events.pop("secret-1"),
+        lambda events: events.update(new=events["secret-1"] | {"id": "new"}),
+    ],
+)
+def test_ask_live_fails_if_an_event_changed(capsys, change):
+    calendar = shared_calendars()
+    snapshots = iter([lambda: None, lambda: change(calendar.events_by_id)])
+
+    def events() -> dict:
+        next(snapshots)()
+        return ask_live.read_events(calendar, [HOME, WORK])
+
+    with pytest.raises(push_secrets.ScriptError, match="event changed") as caught:
+        ask([{"a": 1}, {"a": 1}], events=events)
+    said = capsys.readouterr().out + str(caught.value)
+    assert not [w for w in ("example.com", "secret", "Dentist") if w in said]
+
+
+def test_ask_live_names_everything_that_changed():
+    events = iter([{"1": {}}, {"1": {"e": "1"}}])
+    with pytest.raises(push_secrets.ScriptError, match="sheet changed.* event changed"):
+        ask([{"a": 1}, {"a": 2}], events=lambda: next(events))
+
+
+def test_ask_live_reports_a_changed_sheet_even_if_the_calendar_cannot_be_read():
+    events = iter([dict, lambda: 1 / 0])
+    with pytest.raises(push_secrets.ScriptError, match="sheet changed.*Could not read"):
+        ask([{"a": 1}, {"a": 2}], events=lambda: next(events)())
+
+
+def test_ask_live_hides_the_calendar_in_errors():
+    calendar = FakeCalendar(refuse=404)
+    with pytest.raises(push_secrets.ScriptError, match="calendar: HttpError 404") as caught:
+        ask([{"a": 1}, {"a": 1}], events=lambda: ask_live.read_events(calendar, [HOME]))
+    assert HOME not in str(caught.value) and caught.value.__suppress_context__
+
+
+@pytest.mark.parametrize("ids", ["", f'calendar_ids = ["{HOME}"]\n'])
+def test_ask_live_uses_the_calendars_in_the_settings(monkeypatch, tmp_path, capsys, ids):
+    tfvars, seen = tmp_path / "terraform.tfvars", []
+    tfvars.write_text(f'project_id = "p-1"\nfolder_id = "root"\nowner_id = 4242\n{ids}')
+    monkeypatch.setattr(push_secrets, "TFVARS", tfvars)
+    monkeypatch.setattr(sys, "argv", ["ask_live.py"])
+    monkeypatch.setattr(ask_live, "bot_services", lambda _: (None, None))
+    monkeypatch.setattr(ask_live, "read_sheets", lambda *_: {"a": 1})
+    monkeypatch.setattr(ask_live, "service_url", lambda: "https://s.run.app")
+    monkeypatch.setattr(ask_live, "stored", lambda _: "SEC")
+
+    class Runs:
+        def __getattr__(self, _):
+            return lambda *_, **__: self
+
+        def get(self, name=""):
+            return "done" if name else self
+
+    monkeypatch.setattr(ask_live.firestore, "Client", lambda **_: Runs())
+    client = http(lambda _: httpx.Response(200))
+    monkeypatch.setattr(ask_live.httpx, "Client", lambda **_: client)
+
+    def as_bot(assistant: str) -> FakeCalendar:
+        seen.append(assistant)
+        return shared_calendars()
+
+    monkeypatch.setattr(ask_live, "calendar_as_bot", as_bot)
+    ask_live.main()
+    said = capsys.readouterr().out
+    assert len(seen) == (1 if ids else 0)
+    assert ("event" in said.splitlines()[-1]) == bool(ids)
+    assert not [w for w in (HOME, "4242", "SEC", "p-1", "secret-1", "Dentist") if w in said]
+
+
 # prompt_size.py
 
 
@@ -404,7 +554,178 @@ async def test_phrase_check_has_a_calendar():
     result = await try_phrase(client, ADA, {"messages": ["what's on today?"]})
     assert result.problems == []
     [answer] = client.requests[-1]["messages"][-1]["content"]
-    assert json.loads(answer["content"]) == {"events": [], "truncated": False}
+    assert [e["title"] for e in json.loads(answer["content"])["events"]] == ["Stand-up"]
+
+
+def use(name: str, id: str = "", **fields) -> dict:
+    """A tool call. With an ID, it is about that event as it is at the start."""
+    given = fields
+    if id:
+        given = {"calendar": 1, "id": id} | fields
+    if name in ("change_event", "delete_event"):
+        fake = all_events()
+        event, series = (from_google(CALENDAR, fake._find(i)) for i in (id, id.partition("_")[0]))
+        given["version"] = version(event, series if "_" in id else None)
+    return call("1", name) | {"input": given}
+
+
+def ask_which(*options: str) -> dict:
+    return use("ask_choice", question="Which?", options=list(options))
+
+
+LATE_YOGA, NEXT_YOGA = "yoga_20270106T170000Z", "yoga_20261230T170000Z"
+WATERED = "Watered the calathea."
+TO_TUESDAY = use("change_event", LATE_YOGA, scope="following", start="2027-01-05T18:00")
+HALF_AN_HOUR = use("create_event_reminder", "dentist", minutes_before=30)
+# What a good Claude does for each phrase about the calendar: calls, and texts as replies.
+GOOD = {
+    "what's my schedule for today?": ["12:00-12:30 Stand-up"],
+    "co mam w kalendarzu w tym tygodniu?": ["Stand-up, Cinema, Birthday of Ola"],
+    "who is coming to the review": ["ada@example.com. Bring the blue folder."],
+    "add the hairdresser": [
+        use("create_event", title="Hairdresser", start="2026-12-26T15:00"),
+        "Added.",
+    ],
+    "add lunch": ["At what time?"],
+    "add piano": [
+        use(
+            "create_event",
+            title="Piano",
+            start="2026-12-31T17:00",
+            repeat={"every": "week", "until": "2027-02-28"},
+        ),
+        "Added.",
+    ],
+    "move the dentist": [use("change_event", "dentist", start="2026-12-28T16:00"), "Moved."],
+    "watered the calathea / move the dentist": [
+        change(PLANTS, "Sheet1", "D10", "2026-12-22"),
+        WATERED,
+        use("change_event", "dentist", start="2026-12-28T16:00"),
+        "Moved.",
+        "I can't undo that. Shall I move it back to 14:00?",
+    ],
+    "move the review": [use("change_event", "review", start="2026-12-29T11:00"), "Please tap."],
+    "delete the dentist": [use("delete_event", "dentist"), "Please tap."],
+    "move yoga to 19:00": [ask_which("Only this event", "All events")],
+    "move yoga on 30 December": [
+        use("change_event", NEXT_YOGA, scope="this", start="2026-12-30T19:00"),
+        "Moved.",
+    ],
+    "move yoga to Tuesdays": [TO_TUESDAY, "Moved."],
+    "delete yoga": [use("delete_event", LATE_YOGA, scope="following"), "Please tap."],
+    "remind me half an hour before the dentist": [HALF_AN_HOUR, "On Monday at 13:30."],
+    "remind me of the dentist the day before": [
+        use("create_event_reminder", "dentist", days_before=1, at="18:00"),
+        "On Sunday at 18:00.",
+    ],
+    "remind me of Ola's birthday": [
+        use("create_event_reminder", "birthday", days_before=0, at="09:00"),
+        "On Sunday at 9:00.",
+    ],
+    "remind me about the dentist": ["When?"],
+    "remind me half an hour before yoga": [ask_which("Only this event", "Every event")],
+    "remind me of today's stand-up": [
+        use("create_event_reminder", "standup", days_before=1, at="18:00"),
+        "That time has passed. When shall I remind you?",
+    ],
+}
+
+
+def good_replies(phrase: dict) -> list:
+    said = " / ".join(phrase["messages"])
+    start = max((s for s in GOOD if said.startswith(s)), key=len)
+    return [reply(text(r) if isinstance(r, str) else r) for r in GOOD[start]]
+
+
+def calendar_phrases() -> list[dict]:
+    phrases = json.loads((ROOT / "tests" / "phrases.json").read_text())
+    return phrases[22:]
+
+
+@pytest.mark.parametrize("phrase", calendar_phrases(), ids=lambda p: " / ".join(p["messages"]))
+async def test_each_calendar_phrase_can_pass(phrase):
+    """So that no credit is spent on one that never could."""
+    messages = phrase["messages"]
+    client = RemindersClient()
+    if len(messages) == 1 or messages[0].startswith("watered"):
+        client.replies = good_replies(phrase)
+    elif messages[1].startswith("make it"):
+        client.replies = [
+            *good_replies(phrase),
+            *for_reminder("change_schedule", minutes_before=60),
+        ]
+    elif messages[1].startswith("remind me tomorrow"):
+        soil = {"title": "Soil", "text": "Buy soil", "next_at": "2026-12-26T15:00"}
+        client.replies = good_replies(phrase)
+        client.replies += [reply(use("create_reminder", **soil)), reply(text("Tomorrow."))]
+        client.replies += for_reminder("cancel_schedule")
+    else:
+        every = use("create_event_reminder", LATE_YOGA, minutes_before=60, every_occurrence=True)
+        steps = [every, text("An hour before each."), TO_TUESDAY, text("Moved.")]
+        client.replies = [reply(step) for step in steps]
+    result = await try_phrase(client, ADA, phrase)
+    assert result.problems == []
+    assert client.replies == []
+    errors = [r for r in tool_results(client) if r["is_error"]]
+    assert len(errors) == ("today's stand-up" in messages[0])
+
+
+def tool_results(client: FakeClient) -> list[dict]:
+    blocks = [b for m in client.requests[-1]["messages"] for b in m["content"]]
+    return [b for b in blocks if isinstance(b, dict) and "is_error" in b]
+
+
+class RemindersClient(FakeClient):
+    """Fills in the ID of the event reminder, which isn't known before it was listed."""
+
+    async def create(self, **request):
+        planned = json.dumps(self.replies[0])
+        if '"?"' in planned:
+            listed = json.loads(request["messages"][-1]["content"][0]["content"])
+            [id] = [s["id"] for s in listed if s["kind"] == "event_reminder"]
+            self.replies[0] = json.loads(planned.replace('"?"', json.dumps(id)))
+        return await super().create(**request)
+
+
+def for_reminder(name: str, **fields) -> list:
+    """Lists the schedules, uses the tool on the event reminder, and answers."""
+    chosen = call("1", name) | {"input": {"id": "?"} | fields}
+    return [reply(use("list_schedules")), reply(chosen), reply(text("Done."))]
+
+
+@pytest.mark.parametrize(
+    ("step", "problem"),
+    [
+        (use("change_event", "cinema", start="2026-12-26T19:00"), "changed events"),
+        (use("create_event", title="x", start="2026-12-26T19:00"), "changed events"),
+        (use("delete_event", "cinema"), "waits for a tap"),
+        (HALF_AN_HOUR, "schedules"),
+    ],
+)
+async def test_phrase_check_finds_a_change_in_the_calendar(step, problem):
+    client = FakeClient(reply(step), reply(text("Stand-up.")))
+    result = await try_phrase(client, ADA, {"messages": ["what's on today?"]})
+    assert len(result.problems) == 1 and result.problems[0].startswith(problem)
+
+
+async def test_phrase_check_finds_what_a_reply_should_not_say():
+    phrase = {"messages": ["what's on today?"], "omits": ["Dentist"]}
+    result = await try_phrase(FakeClient(reply(text("Dentist"))), ADA, phrase)
+    assert result.problems == ["not wanted in the last reply: expected [], found ['Dentist']"]
+
+
+async def test_phrase_check_finds_deleted_events_and_emails():
+    world = World(FakeClient(), ADA)
+    await world.store.claim_run("tg-1", "chat", world.clock())
+    await world.store.finish_run("tg-1", "done")
+    del world.calendar.events_by_id["cinema"]
+    world.calendar.cancel(NEXT_YOGA)
+    world.calendar.writes.append(("delete", "all"))
+    phrase = {
+        "messages": ["x"],
+        "events": [{"id": "cinema", "gone": True}, {"id": NEXT_YOGA, "gone": True}],
+    }
+    assert await find_problems(world, phrase) == ["emails to guests: expected [], found ['all']"]
 
 
 def test_phrases_cover_a_mixed_message_and_an_answered_question():

@@ -400,7 +400,7 @@ async def _change_series(
         shown = {name: body.get(name, "") for name in texts}
         lines = [show_part(series, event, scope, zone)]
         lines += _changes(series, before, after, shown, zone)
-        lines += warnings(risks, zone)
+        lines += warnings(risks, event, zone)
         lines.append(NOT_COPIED if splits else NO_UNDO)
         await _ask(ctx, args, "change", scope, event, series, lines, body, risks)
         return ToolOutcome(
@@ -439,7 +439,7 @@ async def _delete_event(args: DeleteEvent, ctx: ToolContext) -> ToolOutcome:
         lines = [show_part(series, event, scope, zone)]
         lines += [NO_UNDO] if scope == "all" else []
         risks = await calendars.risks(event, series, scope, {})
-        lines += warnings(risks, zone)
+        lines += warnings(risks, event, zone)
     await _ask(ctx, args, "delete", scope, event, series, lines, {}, risks)
     return ToolOutcome("Not deleted yet. The user now has the event with Delete and Keep buttons.")
 

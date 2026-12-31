@@ -275,9 +275,9 @@ def show_part(series: Event, event: Event, scope: Scope, zone: ZoneInfo) -> str:
     return f"{series.title}, from {show_when(before, zone)}"
 
 
-def warnings(risks: Risks, zone: ZoneInfo) -> list[str]:
-    """Without the guests."""
-    lines = []
+def warnings(risks: Risks, event: Event, zone: ZoneInfo) -> list[str]:
+    """Without the guests. A split is from the original start of `event` on."""
+    lines, split = [], _show_planned(event, zone)
     if risks.changed:
         lines.append(
             "These were changed or cancelled one by one. They can lose their own time and details, "
@@ -285,9 +285,9 @@ def warnings(risks: Risks, zone: ZoneInfo) -> list[str]:
         )
         lines += _list(risks.changed, zone)
     elif risks.gone_too:  # Otherwise they are among the changed ones.
-        lines += ["These are now dated before that, but go too:", *_list(risks.gone_too, zone)]
+        lines += [f"These are now dated before {split}, but go too:", *_list(risks.gone_too, zone)]
     if risks.left:
-        lines.append("These are now dated after that, but stay as they are:")
+        lines.append(f"These are now dated after {split}, but stay as they are:")
         lines += _list(risks.left, zone)
     if risks.cut_off:
         lines.append(
@@ -305,14 +305,18 @@ def _list(events: Sequence[Event], zone: ZoneInfo) -> list[str]:
     return [*lines, f"- and {more} more"] if more > 0 else lines
 
 
-def _show_changed(event: Event, zone: ZoneInfo) -> str:
+def _show_planned(event: Event, zone: ZoneInfo) -> str:
     planned = original_start(event)
-    was = str(planned)
     if isinstance(planned, datetime):
-        was = f"{planned.astimezone(zone):%Y-%m-%d %H:%M}"
+        return f"{planned.astimezone(zone):%Y-%m-%d %H:%M}"
+    return str(planned)
+
+
+def _show_changed(event: Event, zone: ZoneInfo) -> str:
+    was = _show_planned(event, zone)
     if event.cancelled:
         return f"{was}, cancelled"
-    if event.start != planned:
+    if event.start != original_start(event):
         return f"{show_when(event, zone)}, moved from {was}"
     return f"{show_when(event, zone)}, with its own details"
 
