@@ -1,11 +1,11 @@
 """scripts/calendar_access_test.py, on a calendar in memory."""
 
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from calendar_access_test import GUEST_TITLE, TITLE, Finding, check, check_guest, show
+from calendar_access_test import GUEST_TITLE, TITLE, Finding, _Calendar, check, check_guest, show
 from push_secrets import ScriptError
 
 from tests.fakes import http_error
@@ -142,6 +142,15 @@ class FakeCalendar:
         return found
 
 
+def _raise(error: Exception) -> None:
+    raise error
+
+
+@pytest.fixture(autouse=True)
+def no_waiting(monkeypatch):
+    monkeypatch.setattr("calendar_access_test.sleep", lambda _: None, raising=False)
+
+
 def answers(findings: list[Finding]) -> dict[str, str]:
     return {f.question: f.answer for f in findings}
 
@@ -231,7 +240,29 @@ def test_a_broken_connection_keeps_the_answers_so_far():
 def test_events_that_cannot_be_deleted_are_named(capsys):
     findings = check(FakeCalendar(fail_on="delete"), "test")
     assert not all(f.ok for f in findings)
-    assert TITLE in capsys.readouterr().err
+    said = capsys.readouterr().err
+    assert TITLE in said
+    assert "status 500" in said
+
+
+@pytest.mark.parametrize("error", [http_error(403), http_error(503), TimeoutError()])
+def test_a_deletion_that_fails_once_is_tried_again(error, capsys):
+    calendar = FakeCalendar()
+    delete, tries = calendar.delete, []
+
+    def fails_once(**request: Any) -> Request:
+        tries.append(request["eventId"])
+        if len(tries) == 1:
+            return Request(lambda _: _raise(error))
+        return delete(**request)
+
+    calendar.delete = fails_once
+    events = _Calendar(calendar, "test")
+    events.make(datetime(2027, 1, 4, 9, tzinfo=UTC))
+    events.clean_up()
+    assert len(tries) == 2
+    assert calendar.events_by_id == {}
+    assert capsys.readouterr().err == ""
 
 
 def test_a_failed_change_means_the_feature_cannot_work():

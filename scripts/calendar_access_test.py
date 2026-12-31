@@ -19,6 +19,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from time import sleep
 from typing import Any
 from uuid import uuid4
 
@@ -107,17 +108,28 @@ class _Calendar:
         return sorted(_live(found), key=lambda event: event["originalStartTime"]["dateTime"])
 
     def clean_up(self) -> None:
-        """Delete everything made here, and say so if that fails."""
-        left = 0
-        for id in dict.fromkeys(self._made):
-            try:
-                self.delete(id)
-            except HttpError as error:
-                left += error.status_code not in (404, 410)  # those are gone already
-            except Exception:
-                left += 1
+        """Delete everything made here, trying again if Google refuses, and say what is left."""
+        left = dict.fromkeys(self._made, "")
+        for wait in (0, 2, 5):
+            if left:
+                sleep(wait)
+            left = {id: why for id in left if (why := self._failure(id))}
         if left:
-            print(f'Delete by hand: {left} event(s) titled "{TITLE}".', file=sys.stderr)
+            reasons = ", ".join(sorted(set(left.values())))
+            print(
+                f'Delete by hand: {len(left)} event(s) titled "{TITLE}" ({reasons}).',
+                file=sys.stderr,
+            )
+
+    def _failure(self, id: str) -> str:
+        """Why an event couldn't be deleted, or nothing if it is gone."""
+        try:
+            self.delete(id)
+        except HttpError as error:
+            return "" if error.status_code in (404, 410) else f"status {error.status_code}"
+        except Exception as error:
+            return type(error).__name__
+        return ""
 
 
 def _live(events: list[dict]) -> list[dict]:
