@@ -5,7 +5,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict
 
@@ -19,6 +19,9 @@ from assistant.store import Store
 from assistant.telegram import Telegram
 
 logger = logging.getLogger(__name__)
+
+Weekday = Literal["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+WEEKDAYS: tuple[Weekday, ...] = get_args(Weekday)
 
 type Access = Literal["read", "write"]
 type Handler = Callable[[Any, ToolContext], Awaitable[ToolOutcome]]

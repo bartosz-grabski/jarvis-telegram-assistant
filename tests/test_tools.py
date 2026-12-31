@@ -29,7 +29,9 @@ NAMES = [
     "ask_choice",
     "cancel_schedule",
     "change_cells",
+    "change_event",
     "change_schedule",
+    "create_event",
     "create_reminder",
     "create_sheet_check",
     "create_sheet_file",
@@ -269,6 +271,7 @@ async def test_unexpected_failure_of_a_write_warns_against_repeating(call, store
     monkeypatch.setattr(store, "schedules", fail)
     content = await error(call("remember", key="plants", value="Plants"))
     assert "may still have been saved" in content and "Don't repeat" in content
+    assert "read_sheet" in content and "read_event" in content
     assert "saved" not in await error(call("list_schedules"))  # It only reads.
 
 

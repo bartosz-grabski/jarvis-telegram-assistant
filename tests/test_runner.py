@@ -551,6 +551,7 @@ async def test_stall_after_a_stop_does_not_hold_up_the_message(
     assert "180 seconds" in telegram.texts[-1]
     if name in ("edits_for_run", "get_run"):
         assert "couldn't check whether it changed anything" in telegram.texts[-1]
+        assert "Please check the sheet or the calendar." in telegram.texts[-1]
 
 
 @pytest.mark.parametrize("name", ["append_messages", "edits_for_run", "finish_run"])

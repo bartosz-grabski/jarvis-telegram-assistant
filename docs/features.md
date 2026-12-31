@@ -111,7 +111,9 @@ Jarvis suggests a name and columns for a new sheet, with **Create** and **Change
 
 Jarvis answers questions about the events in the calendars that you share with it: what is on a day, in a week or between other dates, and an event's details, such as its place, description and guests. Repeating events are listed on each of their days. Events that you declined and working locations are left out.
 
-**Try it:** "What's my schedule for today?", "Am I free on Friday afternoon?", "Who is coming to the review?"
+It also creates events, once or repeating, and changes an event's title, time, place or description. New events go in the first calendar in `calendar_ids`. A clear request is saved without asking. An event lasts one hour if you don't say when it ends, and keeps its length if you only move its start. Nothing is saved if the event changed since Jarvis read it.
+
+**Try it:** "What's my schedule for today?", "Am I free on Friday afternoon?", "Who is coming to the review?", "Add the dentist on Friday at 14:00", "Move the dentist to 15:00", "Yoga every Monday at 18:00 until June"
 
 > Today:
 > 09:30–10:00 Stand-up
@@ -132,7 +134,7 @@ Jarvis answers questions about the events in the calendars that you share with i
 
 **Settings and limits:** `calendar_ids`, and `time_zone` for all times, whatever zone the calendar uses. `limits.calendar_days` and `limits.calendar_events` limit one listing. Jarvis says so if a list was cut off.
 
-**It can't:** create, change or delete events, or see a calendar that isn't both shared with it and listed in `calendar_ids`. If the permission hides an event's details, it sees only that you are busy.
+**It can't:** delete events, invite guests, change how often an event repeats, or change more than one occurrence of a repeating event at a time. It can't change events that have guests or that someone else organises, or birthdays, focus time, out of office and events made from Gmail. Use Google Calendar for those. [Undo](#undo) doesn't cover events. Jarvis also can't see a calendar that isn't both shared with it and listed in `calendar_ids`. If the permission hides an event's details, it sees only that you are busy.
 
 ## Remembered facts
 

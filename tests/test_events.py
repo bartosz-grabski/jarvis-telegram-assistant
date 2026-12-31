@@ -4,7 +4,19 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from assistant.events import Event, days_of, from_google, show_when, starts_at
+from assistant.events import (
+    Event,
+    EventRepeat,
+    days_of,
+    from_google,
+    has_values,
+    new_times,
+    show_when,
+    starts_at,
+    to_google_times,
+    to_rule,
+    with_end,
+)
 from tests.fakes import WARSAW
 
 
@@ -191,3 +203,137 @@ def test_a_day_whose_midnight_is_skipped_starts_an_hour_later():
 def test_a_timed_event_starts_in_the_owners_zone():
     start = starts_at(event("2027-01-04T20:00:00-05:00", "2027-01-04T21:00:00-05:00"), WARSAW)
     assert start.isoformat() == "2027-01-05T02:00:00+01:00"
+
+
+# Writing
+
+
+def local(text: str) -> datetime:
+    return datetime.fromisoformat(text).replace(tzinfo=WARSAW)
+
+
+MONDAY = local("2027-01-04T14:00")
+
+
+@pytest.mark.parametrize(
+    ("repeat", "rule"),
+    [
+        (EventRepeat("day"), "FREQ=DAILY"),
+        (EventRepeat("week"), "FREQ=WEEKLY"),
+        (EventRepeat("week", (2, 0, 2)), "FREQ=WEEKLY;BYDAY=MO,WE"),
+        (EventRepeat("month", count=3), "FREQ=MONTHLY;COUNT=3"),
+        (EventRepeat("year"), "FREQ=YEARLY"),
+        # The end of that day in Warsaw, in winter and in summer.
+        (EventRepeat("day", until=date(2027, 2, 1)), "FREQ=DAILY;UNTIL=20270201T225959Z"),
+        (EventRepeat("day", until=date(2027, 7, 1)), "FREQ=DAILY;UNTIL=20270701T215959Z"),
+    ],
+)
+def test_the_rule_of_a_repeating_event(repeat, rule):
+    assert to_rule(repeat, MONDAY) == rule
+
+
+def test_an_all_day_rule_ends_on_a_plain_date():
+    repeat = EventRepeat("week", (0,), until=date(2027, 2, 1))
+    assert to_rule(repeat, date(2027, 1, 4)) == "FREQ=WEEKLY;BYDAY=MO;UNTIL=20270201"
+
+
+@pytest.mark.parametrize(
+    ("repeat", "why"),
+    [
+        (EventRepeat("day", until=date(2027, 2, 1), count=3), "not both"),
+        (EventRepeat("week", (1, 2)), "weekday"),
+        (EventRepeat("month", (0,)), "week"),
+        (EventRepeat("day", until=date(2027, 1, 3)), "before"),
+    ],
+)
+@pytest.mark.parametrize("start", [MONDAY, date(2027, 1, 4)])
+def test_a_rule_that_makes_no_sense_is_refused(repeat, why, start):
+    with pytest.raises(ValueError, match=why):
+        to_rule(repeat, start)
+
+
+def test_an_event_without_an_end_lasts_an_hour_or_a_day():
+    assert with_end(MONDAY, None) == (MONDAY, local("2027-01-04T15:00"))
+    assert with_end(date(2027, 1, 4), None) == (date(2027, 1, 4), date(2027, 1, 4))
+    # The clock goes from 02:00 to 03:00.
+    _, end = with_end(local("2027-03-28T01:30"), None)
+    assert end.isoformat() == "2027-03-28T03:30:00+02:00"
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "why"),
+    [
+        (MONDAY, MONDAY, "after"),
+        (MONDAY, local("2027-01-04T13:00"), "after"),
+        (date(2027, 1, 4), date(2027, 1, 3), "after"),
+        (MONDAY, date(2027, 1, 4), "both"),
+        (date(2027, 1, 4), MONDAY, "both"),
+    ],
+)
+def test_an_end_that_does_not_fit_the_start_is_refused(start, end, why):
+    with pytest.raises(ValueError, match=why):
+        with_end(start, end)
+
+
+def test_an_end_after_the_clock_goes_back_is_accepted():
+    start = datetime(2027, 10, 31, 2, 45, tzinfo=WARSAW)
+    end = datetime(2027, 10, 31, 2, 15, tzinfo=WARSAW, fold=1)
+    assert with_end(start, end) == (start, end)
+
+
+def test_a_new_start_keeps_the_length():
+    assert new_times(timed(), local("2027-01-05T09:00"), None) == (
+        local("2027-01-05T09:00"),
+        local("2027-01-05T10:00"),
+    )
+    trip = event("2027-01-04", "2027-01-07")
+    assert new_times(trip, date(2027, 2, 1), None) == (date(2027, 2, 1), date(2027, 2, 3))
+
+
+def test_a_new_start_keeps_the_length_across_a_clock_change():
+    night = event("2027-01-04T22:00:00+01:00", "2027-01-05T06:00:00+01:00")
+    _, end = new_times(night, local("2027-03-27T22:00"), None)
+    assert end.isoformat() == "2027-03-28T07:00:00+02:00"
+
+
+def test_a_new_kind_of_start_gives_the_usual_length():
+    trip = event("2027-01-04", "2027-01-07")
+    assert new_times(trip, MONDAY, None) == (MONDAY, local("2027-01-04T15:00"))
+    assert new_times(timed(), date(2027, 1, 5), None) == (date(2027, 1, 5), date(2027, 1, 5))
+
+
+def test_a_new_end_keeps_the_start():
+    end = local("2027-01-04T16:30")
+    assert new_times(timed(), None, end) == (timed().start, end)
+    with pytest.raises(ValueError, match="both"):
+        new_times(timed(), None, date(2027, 1, 5))
+
+
+def test_times_are_sent_with_the_day_after_and_without_the_other_kind():
+    assert to_google_times(MONDAY, local("2027-01-04T15:00"), "Europe/Warsaw") == {
+        "start": {
+            "dateTime": "2027-01-04T14:00:00+01:00",
+            "timeZone": "Europe/Warsaw",
+            "date": None,
+        },
+        "end": {
+            "dateTime": "2027-01-04T15:00:00+01:00",
+            "timeZone": "Europe/Warsaw",
+            "date": None,
+        },
+    }
+    assert to_google_times(date(2027, 1, 4), date(2027, 1, 5), "Europe/Warsaw") == {
+        "start": {"date": "2027-01-04", "dateTime": None, "timeZone": None},
+        "end": {"date": "2027-01-06", "dateTime": None, "timeZone": None},
+    }
+
+
+def test_an_event_has_the_values_that_were_sent():
+    found = timed(location="Cafe")
+    times = to_google_times(MONDAY, local("2027-01-04T15:00"), "Europe/Warsaw")
+    assert has_values(found, {"summary": "Dentist", "location": "Cafe", "description": ""} | times)
+    assert not has_values(found, {"summary": "Dentist", "location": ""})
+    assert not has_values(found, to_google_times(MONDAY, local("2027-01-04T16:00"), "UTC"))
+    all_day = to_google_times(date(2027, 1, 4), date(2027, 1, 5), "UTC")
+    assert not has_values(found, all_day)
+    assert has_values(event("2027-01-04", "2027-01-06"), all_day)

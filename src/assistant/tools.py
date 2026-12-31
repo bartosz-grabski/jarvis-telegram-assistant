@@ -4,7 +4,7 @@ import logging
 from collections.abc import Iterable
 from dataclasses import asdict, replace
 from datetime import datetime, time
-from typing import Annotated, Any, Literal, get_args
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -26,20 +26,19 @@ from assistant.schedules import next_time
 from assistant.sheets import EditResult, SheetError
 from assistant.telegram import Button
 from assistant.toolkit import (
+    WEEKDAYS,
     Access,
     Input,
     Tool,
     ToolContext,
     ToolError,
     ToolOutcome,
+    Weekday,
     _json,
     _record,
 )
 
 logger = logging.getLogger(__name__)
-
-Weekday = Literal["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
-WEEKDAYS: tuple[Weekday, ...] = get_args(Weekday)
 
 # How a run's recorded actions start if they only sent the user a message.
 ASKED, FOR_APPROVAL, PROPOSED = "Asked: ", "Sent for approval: ", "Proposed a new sheet: "
@@ -83,7 +82,7 @@ class Registry:
             if tool.access == "write":
                 content += (
                     " The change may still have been saved. Don't repeat it before you have "
-                    "checked, for example with read_sheet or list_schedules."
+                    "checked, for example with read_sheet, read_event or list_schedules."
                 )
             return ToolOutcome(content, is_error=True)
 

@@ -2,11 +2,15 @@
 
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 NO_TITLE = "(no title)"
 # At least one of these is there unless Google shows only when the calendar is busy.
 DETAILS = {"summary", "creator", "organizer"}
+FREQUENCIES = {"day": "DAILY", "week": "WEEKLY", "month": "MONTHLY", "year": "YEARLY"}
+WEEKDAY_CODES = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+USUAL_LENGTH = timedelta(hours=1)
 
 
 @dataclass(frozen=True)
@@ -45,6 +49,16 @@ class Event:
     @property
     def cancelled(self) -> bool:
         return self.status == "cancelled"
+
+
+@dataclass(frozen=True)
+class EventRepeat:
+    """Without `until` or `count`, it never ends. `until` is the last day it can be on."""
+
+    every: Literal["day", "week", "month", "year"]
+    weekdays: tuple[int, ...] = ()  # Monday is 0; only for week, and empty means the start's
+    until: date | None = None
+    count: int | None = None
 
 
 def from_google(calendar_id: str, item: dict) -> Event:
@@ -124,3 +138,111 @@ def show_when(event: Event, zone: ZoneInfo) -> str:
     start, end = starts_at(event, zone), event.end.astimezone(zone)
     until = f"-{end:%H:%M}" if start.date() == end.date() else f" to {end:%Y-%m-%d %H:%M}"
     return f"{start:%Y-%m-%d %H:%M}{until}"
+
+
+# Writing. A ValueError here is fit to show the user.
+
+
+def with_end(
+    start: datetime | date, end: datetime | date | None
+) -> tuple[datetime | date, datetime | date]:
+    """Without an end, an event lasts an hour or one day. For all day, `end` is the last day."""
+    if end is None:
+        return start, _after(start, USUAL_LENGTH) if isinstance(start, datetime) else start
+    if isinstance(start, datetime) and isinstance(end, datetime):
+        # In UTC, because Python ignores clock changes between times of the same zone.
+        fits = end.astimezone(UTC) > start.astimezone(UTC)
+    elif isinstance(start, datetime) or isinstance(end, datetime):
+        raise ValueError("The start and the end must both have a time, or both be only a day.")
+    else:
+        fits = end >= start
+    if not fits:
+        raise ValueError("The end must be after the start.")
+    return start, end
+
+
+def new_times(
+    event: Event, start: datetime | date | None, end: datetime | date | None
+) -> tuple[datetime | date, datetime | date]:
+    """A new start alone keeps the length, unless the event starts or stops lasting all day."""
+    if start is None:
+        return with_end(event.start, end or event.end)
+    if end is None and isinstance(start, datetime) != event.all_day:
+        length = event.end - event.start
+        end = _after(start, length) if isinstance(start, datetime) else start + length
+        return start, end
+    return with_end(start, end)
+
+
+def _after(start: datetime, length: timedelta) -> datetime:
+    """In real hours, also across a clock change."""
+    return (start.astimezone(UTC) + length).astimezone(start.tzinfo)
+
+
+def to_google_times(start: datetime | date, end: datetime | date, zone: str) -> dict[str, dict]:
+    """For a change. None clears what the other kind of event uses."""
+    if not isinstance(end, datetime):
+        end += timedelta(days=1)  # Google stores the day after the last one.
+    return {"start": _to_google_time(start, zone), "end": _to_google_time(end, zone)}
+
+
+def _to_google_time(value: datetime | date, zone: str) -> dict[str, str | None]:
+    if isinstance(value, datetime):
+        return {"dateTime": value.isoformat(), "timeZone": zone, "date": None}
+    return {"date": value.isoformat(), "dateTime": None, "timeZone": None}
+
+
+def has_values(event: Event, body: dict) -> bool:
+    """Whether the event is already as a change, in Google's form, would make it."""
+    return all(_value(event, name) == _wanted(name, value) for name, value in body.items())
+
+
+def _value(event: Event, name: str) -> object:
+    fields = {
+        "summary": event.title,
+        "location": event.place,
+        "description": event.description,
+        "start": event.start,
+        "end": event.end,
+    }
+    return fields[name]
+
+
+def _wanted(name: str, value: str | dict) -> object:
+    if not isinstance(value, dict):
+        return value
+    time = _time({key: part for key, part in value.items() if part})
+    if name == "end" and not isinstance(time, datetime):
+        time -= timedelta(days=1)
+    return time
+
+
+def to_rule(repeat: EventRepeat, start: datetime | date) -> str:
+    """Without "RRULE:". A `start` with a time must be in the owner's zone."""
+    if repeat.until and repeat.count:
+        raise ValueError("Give until or count, not both.")
+    if repeat.weekdays and repeat.every != "week":
+        raise ValueError("Weekdays are only for every week.")
+    if repeat.weekdays and start.weekday() not in repeat.weekdays:
+        raise ValueError("The event must start on one of its weekdays.")
+    parts = [f"FREQ={FREQUENCIES[repeat.every]}"]
+    if repeat.weekdays:
+        codes = [WEEKDAY_CODES[day] for day in sorted(set(repeat.weekdays))]
+        parts.append(f"BYDAY={','.join(codes)}")
+    if repeat.count:
+        parts.append(f"COUNT={repeat.count}")
+    if repeat.until:
+        parts.append(f"UNTIL={_last_moment(repeat.until, start)}")
+    return ";".join(parts)
+
+
+def _last_moment(until: date, start: datetime | date) -> str:
+    """Google wants a time in UTC if the event has a time, and otherwise a date."""
+    if not isinstance(start, datetime):
+        if until < start:
+            raise ValueError("The event would stop repeating before it starts.")
+        return f"{until:%Y%m%d}"
+    if until < start.date():
+        raise ValueError("The event would stop repeating before it starts.")
+    end = midnight(until + timedelta(days=1), start.tzinfo).astimezone(UTC) - timedelta(seconds=1)
+    return f"{end:%Y%m%dT%H%M%SZ}"

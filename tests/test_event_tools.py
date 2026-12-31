@@ -1,7 +1,10 @@
 """The calendar tools, on a fake Google Calendar."""
 
+import asyncio
 import json
 import logging
+import time
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -10,6 +13,7 @@ from assistant.calendars import Calendars
 from assistant.config import Limits
 from assistant.event_tools import version, why_read_only
 from assistant.events import Event, from_google
+from assistant.store import MemoryStore
 from assistant.tools import ToolContext, ToolOutcome, build_registry
 from tests.fakes import ADA, WARSAW, FakeCalendar, http_error
 
@@ -25,7 +29,24 @@ def google() -> FakeCalendar:
 
 
 @pytest.fixture
-def make(google):
+async def store() -> MemoryStore:
+    store = MemoryStore()
+    await store.claim_run("r1", "chat", datetime(2027, 1, 4, tzinfo=UTC))
+    return store
+
+
+@pytest.fixture
+def actions(store):
+    """What the run is recorded to have done."""
+
+    async def actions() -> list[str]:
+        return (await store.get_run("r1")).actions
+
+    return actions
+
+
+@pytest.fixture
+def make(google, store):
     """Calls a tool as Claude does. `limits` are the ones that differ from the defaults."""
 
     def build(*ids: str, **limits: int):
@@ -33,7 +54,7 @@ def make(google):
             pass
 
         calendars = Calendars(google, ids, BOT, 15, WARSAW, Limits(**limits), no_wait)
-        ctx = ToolContext("r1", *[None] * 6, owner=ADA, calendars=calendars)
+        ctx = ToolContext("r1", None, None, store, *[None] * 3, owner=ADA, calendars=calendars)
         registry = build_registry()
 
         async def call(name: str, /, **raw_input: Any) -> ToolOutcome:
@@ -133,7 +154,9 @@ async def test_a_list_that_is_cut_off_says_so(make, google):
     assert len(found["events"]) == 1 and found["truncated"] is True
 
 
-@pytest.mark.parametrize("day", ["2027-02-30", "tomorrow", "2027-01-04T10:00", "20270104"])
+@pytest.mark.parametrize(
+    "day", ["2027-02-30", "tomorrow", "2027-01-04T10:00", "20270104", "9999-12-31", "0001-01-01"]
+)
 async def test_a_day_must_be_a_real_date(call, google, day):
     assert "first_day" in await error(call("list_events", first_day=day, last_day=DAY))
     assert google.calls == []
@@ -185,6 +208,7 @@ async def test_instructions_in_an_event_stay_inside_the_json(call, google):
     ("fields", "reason"),
     [
         (OTHERS, "Bob"),
+        (OTHERS, "Google Calendar"),
         ({"organizer": {"email": "bob@example.com"}}, "bob@example.com"),
         ({"eventType": "birthday"}, "Google Calendar"),
         ({"eventType": "fromGmail"}, "Google Calendar"),
@@ -206,6 +230,13 @@ def test_a_busy_event_is_read_only_although_no_organiser_is_shown():
     times = {"start": {"date": DAY}, "end": {"date": NEXT}}
     event = from_google(HOME, {"id": "e", "visibility": "private"} | times)
     assert event.own and "busy" in why_read_only(event)
+
+
+def test_an_event_from_gmail_is_not_said_to_be_someone_elses():
+    placeholder = {"organizer": {"email": "unknownorganizer@example.com"}}
+    times = {"start": {"date": DAY}, "end": {"date": NEXT}}
+    event = from_google(HOME, {"id": "e", "eventType": "fromGmail"} | placeholder | times)
+    assert "kind of event" in why_read_only(event)
 
 
 # Versions
@@ -291,6 +322,9 @@ async def test_without_calendars_the_guide_is_named(make, missing):
 
     assert "features.md" in await error(call("list_events", first_day=DAY, last_day=DAY))
     assert "features.md" in await error(call("read_event", calendar=1, id="e"))
+    assert "features.md" in await error(call("create_event", title="Dentist", start=DAY))
+    changed = call("change_event", calendar=1, id="e", version="v", title="New")
+    assert "features.md" in await error(changed)
 
 
 @pytest.mark.parametrize(
@@ -302,3 +336,347 @@ async def test_an_unexpected_failure_shows_and_logs_only_its_type(call, google, 
         content = await error(call("read_event", calendar=1, id="e"))
     assert type(failure).__name__ in caplog.text
     assert HOME not in content + caplog.text
+
+
+# Creating
+
+
+async def saved(outcome) -> dict:
+    result = await outcome
+    assert not result.is_error, result.content
+    word, _, event = result.content.partition(" ")
+    assert word == "Saved."
+    return json.loads(event)
+
+
+async def test_a_new_event_lasts_an_hour_in_the_first_calendar(call, google, actions):
+    event = await saved(call("create_event", title="Dentist", start=f"{DAY}T14:00"))
+    id = event.pop("id")
+    assert event == {"calendar": 1, "title": "Dentist", "when": f"{DAY} 14:00-15:00"}
+    item = google.events_by_id[id]
+    assert item["start"] == {"dateTime": f"{DAY}T14:00:00+01:00", "timeZone": "Europe/Warsaw"}
+    assert item["end"] == {"dateTime": f"{DAY}T15:00:00+01:00", "timeZone": "Europe/Warsaw"}
+    assert not {"location", "description", "recurrence"} & item.keys()
+    assert google.calls == [("insert", HOME)]
+    assert google.writes == [("insert", "none")]
+    assert await actions() == [f"Created the event Dentist, {DAY} 14:00-15:00."]
+
+
+async def test_a_new_event_with_everything(call, google):
+    event = await saved(
+        call(
+            "create_event",
+            title="Class",
+            start=f"{DAY}T18:00",
+            end=f"{DAY}T19:30",
+            place="Gym",
+            description="Bring a towel",
+            repeat={"every": "week", "weekdays": ["wednesday", "monday"], "count": 4},
+        )
+    )
+    assert event["when"] == f"{DAY} 18:00-19:30" and event["repeats"] is True
+    item = google.events_by_id[event["id"]]
+    assert (item["location"], item["description"]) == ("Gym", "Bring a towel")
+    assert item["recurrence"] == ["RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=4"]
+
+
+async def test_a_new_all_day_event_ends_on_the_last_day_given(call, google):
+    one = await saved(call("create_event", title="Holiday", start=DAY))
+    assert one["when"] == f"{DAY}, all day"
+    assert google.events_by_id[one["id"]]["end"] == {"date": NEXT}
+    trip = await saved(call("create_event", title="Trip", start=DAY, end="2027-01-06"))
+    assert trip["when"] == f"{DAY} to 2027-01-06, all day"
+    assert google.events_by_id[trip["id"]]["end"] == {"date": "2027-01-07"}
+
+
+async def test_the_same_call_in_one_run_makes_one_event(call, google):
+    for _ in range(2):
+        await saved(call("create_event", title="Dentist", start=f"{DAY}T14:00"))
+    assert len(google.events_by_id) == 1
+    await saved(call("create_event", title="Dentist", start=f"{DAY}T16:00"))
+    assert len(google.events_by_id) == 2
+
+
+@pytest.mark.parametrize(
+    ("fields", "why"),
+    [
+        ({"start": "2027-02-30T10:00"}, "start"),
+        ({"start": f"{DAY}T25:00"}, "start"),
+        ({"start": f"{DAY}T10:00+05:00"}, "start"),
+        ({"start": "9999-12-31T23:30"}, "start"),
+        ({"title": " "}, "title"),
+        ({"end": f"{DAY}T14:00"}, "after"),
+        ({"end": DAY}, "both"),
+        ({"repeat": {"every": "week", "weekdays": ["friday"]}}, "weekday"),
+        ({"repeat": {"every": "day", "until": NEXT, "count": 2}}, "not both"),
+        ({"repeat": {"every": "day", "count": 0}}, "count"),
+    ],
+)
+async def test_a_new_event_that_makes_no_sense_is_refused(call, google, actions, fields, why):
+    content = await error(
+        call("create_event", **{"title": "Dentist", "start": f"{DAY}T14:00"} | fields)
+    )
+    assert why in content and "unexpectedly" not in content
+    assert google.calls == [] and await actions() == []
+
+
+async def test_an_unknown_result_is_not_called_saved(call, google, actions):
+    google.after["insert"], google.before["get"] = [TimeoutError(HOME)], [TimeoutError(HOME)]
+    content = await error(call("create_event", title="Dentist", start=f"{DAY}T14:00"))
+    assert "couldn't confirm" in content and "Don't repeat" in content and HOME not in content
+    [action] = await actions()
+    assert "Dentist" in action and "couldn't confirm" in action
+
+
+@pytest.mark.parametrize("reason", ["quotaExceeded", "rateLimitExceeded"])
+async def test_a_refusal_by_google_says_that_nothing_was_saved(
+    call, google, actions, caplog, reason
+):
+    add(google, "e")
+    version = (await details(call, "e"))["version"]
+    for name, fields in (
+        ("insert", {"title": "Dentist", "start": DAY}),
+        ("patch", {"calendar": 1, "id": "e", "version": version, "title": "New"}),
+    ):
+        google.before[name] = [http_error(403, reason) for _ in range(3)]
+        tool = "create_event" if name == "insert" else "change_event"
+        content = await error(call(tool, **fields))
+        assert "Nothing was saved" in content and "may still" not in content
+    assert await actions() == [] and google.writes == []
+    assert "HttpError" in caplog.text and HOME not in caplog.text
+
+
+# Changing
+
+
+@pytest.fixture
+def change(call):
+    """Reads the event, then changes it. `now` runs in between."""
+
+    async def change(id: str = "e", now=None, **fields: Any) -> ToolOutcome:
+        version = (await details(call, id))["version"]
+        if now:
+            now()
+        return await call("change_event", **{"calendar": 1, "id": id, "version": version} | fields)
+
+    return change
+
+
+@pytest.fixture
+def sent(google, monkeypatch) -> list[dict]:
+    """The bodies of all changes."""
+    bodies, patch = [], google.patch
+
+    def record(**request: Any):
+        bodies.append(request["body"])
+        return patch(**request)
+
+    monkeypatch.setattr(google, "patch", record)
+    return bodies
+
+
+async def test_only_the_given_fields_are_changed(change, google, sent, actions):
+    add(google, "e", summary="Dentist", location="Cafe", description="Bring the card")
+    event = await saved(change(title="Doctor"))
+    assert (event["title"], event["place"]) == ("Doctor", "Cafe")
+    assert sent == [{"summary": "Doctor"}]
+    assert google.writes == [("patch", "none")]
+    assert await actions() == [f"Changed the event Doctor, {DAY} 14:00-15:00."]
+
+
+async def test_an_empty_place_or_description_is_cleared(change, google, sent):
+    add(google, "e", location="Cafe", description="Bring the card")
+    assert "place" not in await saved(change(place="", description=""))
+    assert sent == [{"location": "", "description": ""}]
+
+
+async def test_a_new_start_keeps_the_length(change, google, sent):
+    add(google, "e")
+    assert (await saved(change(start="2027-07-04T09:00")))["when"] == "2027-07-04 09:00-10:00"
+    assert sent[0].keys() == {"start", "end"}
+
+
+async def test_a_new_end_leaves_the_start_alone(change, google, sent):
+    add(google, "e")
+    assert (await saved(change(end=f"{DAY}T17:00")))["when"] == f"{DAY} 14:00-17:00"
+    assert sent[0].keys() == {"end"}
+
+
+async def test_an_event_keeps_its_own_time_zone(change, google):
+    add(google, "e")
+    for key in ("start", "end"):
+        google.events_by_id["e"][key]["timeZone"] = "America/New_York"
+    assert (await saved(change(start=f"{DAY}T16:00")))["when"] == f"{DAY} 16:00-17:00"
+    assert google.events_by_id["e"]["start"]["timeZone"] == "America/New_York"
+
+
+async def test_an_all_day_event_can_get_a_time_and_back(change, google, sent):
+    google.add(HOME, "e", DAY, NEXT)
+    assert (await saved(change(start=f"{DAY}T09:00")))["when"] == f"{DAY} 09:00-10:00"
+    assert sent[0]["start"]["date"] is None and sent[0]["end"]["date"] is None
+    assert (await saved(change(start=NEXT)))["when"] == f"{NEXT}, all day"
+
+
+@pytest.mark.parametrize(
+    ("fields", "why"),
+    [
+        ({}, "Nothing to change"),
+        ({"end": f"{DAY}T13:00"}, "after"),
+        ({"end": NEXT}, "both"),
+        ({"calendar": 3, "title": "New"}, "from 1 to 2"),
+        ({"title": ""}, "title"),
+    ],
+)
+async def test_a_change_that_makes_no_sense_is_refused(change, google, sent, fields, why):
+    add(google, "e")
+    content = await error(change(**fields))
+    assert why in content and "unexpectedly" not in content
+    assert sent == []
+
+
+async def test_a_stale_version_must_be_read_again(change, google, sent, actions):
+    add(google, "e")
+    content = await error(change(title="New", version="0" * 16))
+    assert "read_event" in content and "Nothing was saved" in content
+    assert sent == [] and await actions() == []
+
+
+async def test_a_change_just_before_saving_must_be_read_again(change, google, actions):
+    add(google, "e")
+    google.before["patch"] = [lambda: google.events_by_id["e"].update(etag="newer")]
+    content = await error(change(title="New"))
+    assert "read_event" in content and "Nothing was saved" in content
+    assert google.writes == [] and await actions() == []
+
+
+async def test_an_event_deleted_since_is_said_to_be_gone(change, google, sent):
+    add(google, "e")
+    content = await error(change(title="New", now=google.events_by_id.clear))
+    assert "no such event" in content and sent == []
+
+
+async def test_a_change_that_cannot_be_checked_is_unknown(change, google, actions):
+    add(google, "e", summary="Dentist")
+
+    def lose_the_answer() -> None:
+        google.after["patch"] = [TimeoutError(HOME)]
+        google.before["get"] = [lambda: None, TimeoutError(HOME)]  # The second is the check.
+
+    content = await error(change(title="New", now=lose_the_answer))
+    assert "couldn't confirm" in content and HOME not in content
+    [action] = await actions()
+    assert "Dentist" in action and "couldn't confirm" in action
+
+
+@pytest.mark.parametrize("fields", [OTHERS, {"eventType": "birthday"}])
+async def test_an_event_that_is_read_only_is_never_written(change, google, sent, fields):
+    add(google, "e", **fields)
+    assert "Google Calendar" in await error(change(title="New"))
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    "fields", [{"attendees": [{"email": "bob@example.com"}]}, {"attendeesOmitted": True}]
+)
+async def test_an_event_with_guests_is_never_written(change, google, sent, fields):
+    add(google, "e", **fields)
+    content = await error(change(title="New"))
+    assert "guests" in content and "Google Calendar" in content
+    assert sent == []
+
+
+async def test_an_event_whose_only_guest_is_the_owner_is_changed(change, google):
+    add(google, "e", attendees=[{"email": HOME, "self": True}])
+    await saved(change(title="New"))
+    assert google.writes == [("patch", "none")]
+
+
+# Repeating events
+
+SECOND = "s_20270105T130000Z"
+
+
+async def test_a_repeating_event_needs_a_scope(change, google, sent):
+    add_series(google)
+    content = await error(change(SECOND, title="New"))
+    assert "ask_choice" in content
+    assert all(words in content for words in ("this event", "this and following", "all events"))
+    assert sent == []
+
+
+async def test_one_occurrence_is_changed_alone(change, call, google):
+    add_series(google)
+    event = await saved(change(SECOND, scope="this", title="New", start=f"{NEXT}T16:00"))
+    assert event["when"] == f"{NEXT} 16:00-17:00"
+    listed_now = (await listed(call, DAY, "2027-01-07"))["events"]
+    assert [e["title"] for e in listed_now] == ["s", "New", "s", "s"]
+
+
+@pytest.mark.parametrize("scope", ["following", "all"])
+async def test_more_than_one_occurrence_cannot_be_changed_yet(change, google, sent, scope):
+    add_series(google)
+    content = await error(change(SECOND, scope=scope, title="New"))
+    assert "can't" in content and "yet" in content and "Google Calendar" in content
+    assert sent == []
+
+
+async def test_a_whole_series_is_not_taken_for_one_occurrence(change, google, sent):
+    """create_event gives the ID of the series."""
+    add_series(google)
+    assert "list_events" in await error(change("s", scope="this", title="New"))
+    assert sent == []
+
+
+async def test_a_scope_for_an_event_that_does_not_repeat(change, google, sent):
+    add(google, "e")
+    for scope in ("following", "all"):
+        assert "doesn't repeat" in await error(change(scope=scope, title="New"))
+    assert sent == []
+    await saved(change(scope="this", title="New"))
+
+
+# Stopped during the call
+
+
+async def stopped_during(google: FakeCalendar, name: str, calling) -> None:
+    """Cancels the tool while Google is at work, as the runner does when a run is stopped."""
+    loop, reached = asyncio.get_running_loop(), asyncio.Event()
+    google.before[name] = [lambda: loop.call_soon_threadsafe(reached.set)]
+    google.after[name] = [lambda: time.sleep(0.05)]
+    task = asyncio.create_task(calling)
+    async with asyncio.timeout(5):
+        await reached.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_a_stop_while_creating_is_recorded(call, google, actions):
+    await stopped_during(google, "insert", call("create_event", title="Dentist", start=DAY))
+    [action] = await actions()
+    assert "Dentist" in action and "may have been saved" in action
+
+
+async def test_a_stop_while_changing_is_recorded(call, google, actions):
+    add(google, "e", summary="Dentist")
+    fields = {"calendar": 1, "id": "e", "version": (await details(call, "e"))["version"]}
+    await stopped_during(google, "patch", call("change_event", **fields, title="New"))
+    [action] = await actions()
+    assert "Dentist" in action and "may have been saved" in action
+
+
+async def test_a_stop_while_reading_records_nothing(call, google, actions):
+    add(google, "e")
+    fields = {"calendar": 1, "id": "e", "version": (await details(call, "e"))["version"]}
+    await stopped_during(google, "get", call("change_event", **fields, title="New"))
+    assert await actions() == []
+
+
+async def test_a_store_that_hangs_does_not_hold_up_a_stop(call, google, store, monkeypatch):
+    async def hang(*_: Any) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(store, "record_action", hang)
+    monkeypatch.setattr("assistant.event_tools.RECORD_SECONDS", 0.01)
+    async with asyncio.timeout(5):
+        await stopped_during(google, "insert", call("create_event", title="Dentist", start=DAY))

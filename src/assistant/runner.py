@@ -28,7 +28,7 @@ STORE_SECONDS = 5  # for one store call
 CHECK_SECONDS = 20  # for finding out what a run changed
 RETRY_REPLY_AFTER = (2, 5)
 
-UNCHECKED = "I couldn't check whether it changed anything. Please check the sheet."
+UNCHECKED = "I couldn't check whether it changed anything. Please check the sheet or the calendar."
 
 type OnStep = Callable[[str], Awaitable[None]]
 

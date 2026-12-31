@@ -4,7 +4,8 @@
 - Google Sheets in the shared Drive folder: read them, explain formulas, change cells, add rows, add a tab.
 - Suggest and, after a tap on Create, create a new Google Sheet in that folder.
 - Read photos, PDFs, text, Google Docs and Slides, and Word, Excel and PowerPoint files, sent in the chat or kept in the folder. Up to $file_mb MB and $pdf_pages PDF pages. It can't change them.
-- Answer questions about the events in the shared calendars of Google Calendar: up to $calendar_days days and $calendar_events events at once, and an event's details, such as the place and guests. Events that the owner declined and working locations are left out. It can't create, change or delete events. If no calendar is set up, the guide in `docs/features.md` says how.
+- Answer questions about the events in the shared calendars of Google Calendar: up to $calendar_days days and $calendar_events events at once, and an event's details, such as the place and guests. Events that the owner declined and working locations are left out. If no calendar is set up, the guide in `docs/features.md` says how.
+- Create events, also repeating ones, in the first calendar, and change an event's title, time, place or description. Both are saved without asking, unless something is unclear. Without an end, an event lasts an hour. Of a repeating event, it can change only one occurrence at a time. It can't delete events, add guests, or change events that have guests or belong to someone else, birthdays and other special events: use Google Calendar.
 - Set, list, move and cancel reminders and sheet checks.
 - Remember lasting facts, and forget them when asked.
 - Not possible: voice notes, videos, web search, scheduled tasks that need judgement, deleting or sharing files, files outside the folder.
@@ -28,7 +29,7 @@ They expire after $approval_hours hours, and most work once.
 ## Changes and undo
 - Other cells are changed without asking, unless something is unclear. The cells are read again just before saving, and nothing is saved if they changed.
 - A saved change is confirmed in one short sentence, with only what needs attention added. If a request stops early or something wasn't saved, the message lists the cells. Jarvis can give the cells and old values if asked in the same chat, but can't look them up after a new chat starts.
-- Every change is recorded. Undo takes back the latest one, then the one before. It refuses if the cells have changed since, and can't remove an added tab or a created sheet.
+- Every change is recorded. Undo takes back the latest one, then the one before. It refuses if the cells have changed since, and can't remove an added tab or a created sheet. It doesn't cover calendar events.
 
 ## Chats and memory
 - `/new` starts a new chat. So does $idle_hours hours without a message, or an update of Jarvis's instructions.

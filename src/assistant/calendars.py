@@ -5,25 +5,36 @@ its type may be logged or shown.
 """
 
 import asyncio
+import hashlib
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from googleapiclient.errors import HttpError
 
 from assistant.config import Limits
 from assistant.drive import call_google
-from assistant.events import Event, days_of, from_google, midnight, starts_at
+from assistant.events import Event, days_of, from_google, has_values, midnight, starts_at
 
 WAITS = (1, 2)  # seconds before the second and the third try
 TOO_FAST = (b'"rateLimitExceeded"', b'"userRateLimitExceeded"')
 USED_UP = (b'"quotaExceeded"', b'"dailyLimitExceeded"')
 SWITCHED_OFF = (b'"accessNotConfigured"', b'"SERVICE_DISABLED"')
 GONE = (404, 410)
+TAKEN = 409  # an event with this ID exists, or did before it was deleted
+CHANGED = 412  # the event isn't the version that If-Match names
 DEFAULT_LIMITS = Limits()
 NOT_SET_UP = 'The calendar isn\'t set up yet. See "Google Calendar" in docs/features.md.'
 SERVICE_OFF = "The Google Calendar service isn't switched on in the bot's project."
+
+
+# changed_since: nothing was saved, because the event is no longer as it was read.
+# unknown: it may have been saved, and that couldn't be checked.
+type Saved = Literal["saved", "changed_since", "unknown"]
+# What a look at the event after a failed try shows. None: that try saved nothing so far.
+type Seen = tuple[Saved, Event | None] | None
 
 
 class CalendarError(Exception):
@@ -85,8 +96,7 @@ class Calendars:
     async def find(self, calendar_id: str, event_id: str) -> Event | None:
         """None if the event was deleted or cancelled."""
         self.require(calendar_id)
-        request = self._service.events().get(calendarId=calendar_id, eventId=event_id)
-        item = await self._call_for_event(calendar_id, request)
+        item = await self._item(calendar_id, event_id)
         if item is None or item.get("status") == "cancelled":
             return None
         return from_google(calendar_id, item)
@@ -122,6 +132,123 @@ class Calendars:
                 break
         return sorted(found, key=self._order)[:limit], len(found) > limit
 
+    # Writing. These raise an error only if nothing was saved.
+
+    async def create(self, key: str, body: dict) -> tuple[Saved, Event | None]:
+        """In the first calendar. A `key` makes a second event only if its first was deleted."""
+        if not self._ids:
+            raise CalendarClosed(NOT_SET_UP)
+        saved, event = await self._insert(hashlib.sha256(key.encode()).hexdigest()[:32], body)
+        if saved == "changed_since":  # Google never gives a deleted event's ID to a new one.
+            return await self._insert(uuid4().hex, body)
+        return saved, event
+
+    async def patch(
+        self, event: Event, body: dict, tell: bool = False
+    ) -> tuple[Saved, Event | None]:
+        """Changes only what is in `body`. `tell` makes Google email the guests."""
+        id = self.require(event.calendar_id)
+
+        def request() -> Any:
+            return _if_unchanged(
+                event,
+                self._service.events().patch(
+                    calendarId=id, eventId=event.id, body=body, sendUpdates=_who(tell)
+                ),
+            )
+
+        async def look() -> Seen:
+            now = await self.find(id, event.id)
+            if now and has_values(now, body):
+                return "saved", now
+            return None if now and now.etag == event.etag else ("unknown", None)
+
+        return await self._write(id, request, look)
+
+    async def delete(self, event: Event, tell: bool = False) -> Saved:
+        """`tell` makes Google email the guests."""
+        id = self.require(event.calendar_id)
+
+        def request() -> Any:
+            return _if_unchanged(
+                event,
+                self._service.events().delete(
+                    calendarId=id, eventId=event.id, sendUpdates=_who(tell)
+                ),
+            )
+
+        async def look() -> Seen:
+            now = await self.find(id, event.id)
+            if now is None:
+                return "saved", None
+            return None if now.etag == event.etag else ("unknown", None)
+
+        saved, _ = await self._write(id, request, look)
+        return saved
+
+    async def _insert(self, event_id: str, body: dict) -> tuple[Saved, Event | None]:
+        """`changed_since` means that the ID belongs to a deleted event."""
+        id = self._ids[0]
+
+        def request() -> Any:
+            return self._service.events().insert(
+                calendarId=id, body=body | {"id": event_id}, sendUpdates=_who(False)
+            )
+
+        async def look() -> Seen:
+            item = await self._item(id, event_id)
+            if item is None:
+                return None
+            if item.get("status") == "cancelled":
+                return "changed_since", None
+            return "saved", from_google(id, item)
+
+        return await self._write(id, request, look)
+
+    async def _write(
+        self,
+        calendar_id: str,
+        request: Callable[[], Any],
+        look: Callable[[], Awaitable[Seen]],
+    ) -> tuple[Saved, Event | None]:
+        """A try that fails may still have been saved, so `look` comes before the next one.
+
+        A try without an answer can even be carried out later. The next one is safe all the same,
+        because Google refuses an outdated version and a used ID. But if none of them is confirmed,
+        the result stays unknown.
+        """
+        in_doubt = False  # a try may have been saved
+        unanswered = False  # and may still be, or what Google says doesn't fit what is there
+        for wait in (*WAITS, None):
+            try:
+                item = await call_google(request(), self._seconds)
+                return "saved", from_google(calendar_id, item) if item else None
+            except Exception as error:
+                failure = error
+            status = failure.status_code if isinstance(failure, HttpError) else None
+            refused = status is not None and status < 500 and status != TAKEN
+            in_doubt = in_doubt or not refused
+            unanswered = unanswered or status in (None, TAKEN, CHANGED)
+            if in_doubt:
+                try:
+                    seen = await look()
+                except Exception:
+                    return "unknown", None
+                if seen:
+                    return seen
+            elif status == CHANGED:
+                return "changed_since", None
+            elif status in GONE:
+                await self._check_open(calendar_id)
+                return "changed_since", None
+            if wait is None or (refused and not _is_busy(failure)):
+                break
+            await self._sleep(wait)
+        if unanswered:
+            return "unknown", None
+        self._raise_if_closed(calendar_id, failure)
+        raise failure
+
     async def _between(self, id: str, first: date, last: date) -> list[Event]:
         """Stops once there are more than can be shown."""
         found: list[Event] = []
@@ -154,6 +281,11 @@ class Calendars:
         # In UTC, because Python ignores clock changes between times of the same zone.
         return starts_at(event, self._zone).astimezone(UTC)
 
+    async def _item(self, calendar_id: str, event_id: str) -> dict | None:
+        """As Google gives it, also if it is cancelled."""
+        request = self._service.events().get(calendarId=calendar_id, eventId=event_id)
+        return await self._call_for_event(calendar_id, request)
+
     async def _call_for_event(self, calendar_id: str, request: Any) -> Any:
         """None if the event is gone. Google answers the same when the whole calendar is closed."""
         try:
@@ -162,9 +294,12 @@ class Calendars:
             if error.status_code not in GONE:
                 self._raise_if_closed(calendar_id, error)
                 raise
+        await self._check_open(calendar_id)
+        return None
+
+    async def _check_open(self, calendar_id: str) -> None:
         events = self._service.events()
         await self._call(calendar_id, events.list(calendarId=calendar_id, maxResults=1))
-        return None
 
     async def _call(self, calendar_id: str, request: Any) -> Any:
         try:
@@ -195,6 +330,16 @@ class Calendars:
             f"I can't open calendar {number} in the settings. Share it with {self._address} as "
             '"Make changes and see event details".'
         ) from None
+
+
+def _who(tell: bool) -> str:
+    return "all" if tell else "none"
+
+
+def _if_unchanged(event: Event, request: Any) -> Any:
+    """Google then refuses the request if the event was changed since it was read."""
+    request.headers["If-Match"] = event.etag
+    return request
 
 
 def _has_reason(error: HttpError, reasons: Sequence[bytes]) -> bool:

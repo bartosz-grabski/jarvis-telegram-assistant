@@ -426,6 +426,8 @@ class FakeCalendar:
     `zone` is the calendars' own. Events given at the start belong to every calendar.
     `calendar_error` holds a status that every call for that calendar gets, and `errors` are raised
     by the next calls, one each. `calls` lists every call by name and calendar.
+    `before` and `after` hold what happens at the next calls of a name, one each: an error to raise
+    or a function to run. After the call, an error means that the work was done but the answer lost.
     """
 
     def __init__(
@@ -451,6 +453,8 @@ class FakeCalendar:
         self.calls: list[tuple[str, str]] = []
         self.calendar_error: dict[str, int] = {}
         self.errors: list[Exception] = []
+        self.before: dict[str, list[Exception | Callable[[], Any]]] = {}
+        self.after: dict[str, list[Exception | Callable[[], Any]]] = {}
         self._calendar_of: dict[str, str] = {}
 
     # For tests
@@ -539,7 +543,10 @@ class FakeCalendar:
         def patch(headers: dict) -> dict:
             event = self._in(calendarId, eventId)
             self._check_etag(headers, event)
-            event = event | body
+            event = _merged(event, body)
+            for key in ("start", "end"):
+                if {"date", "dateTime"} <= event.get(key, {}).keys():
+                    raise http_error(400)
             (self.events_by_id if eventId in self.events_by_id else self.moved)[eventId] = event
             return self._saved("patch", sendUpdates, event)
 
@@ -548,7 +555,10 @@ class FakeCalendar:
     def delete(self, *, calendarId: str, eventId: str, sendUpdates: str) -> FakeCalendarRequest:
         def delete(headers: dict) -> str:
             self._check_etag(headers, self._in(calendarId, eventId))
-            del self.events_by_id[eventId]
+            if eventId in self.events_by_id:
+                del self.events_by_id[eventId]
+            else:
+                self.cancel(eventId)
             self.writes.append(("delete", sendUpdates))
             return ""
 
@@ -588,7 +598,10 @@ class FakeCalendar:
                 raise http_error(self._refuse)
             if name == self._fail_on:
                 raise self._error or http_error(500)
-            return action(headers)
+            _next(self.before, name)
+            answer = action(headers)
+            _next(self.after, name)
+            return answer
 
         return FakeCalendarRequest(run)
 
@@ -643,6 +656,25 @@ class FakeCalendar:
             occurrence |= {"start": at, "end": end, "recurringEventId": id, "originalStartTime": at}
             found.append(self.moved.get(occurrence["id"], occurrence))
         return found
+
+
+def _next(planned: dict[str, list[Exception | Callable[[], Any]]], name: str) -> None:
+    if not planned.get(name):
+        return
+    step = planned[name].pop(0)
+    if isinstance(step, Exception):
+        raise step
+    step()
+
+
+def _merged(old: dict, new: dict) -> dict:
+    """As Google patches: objects field by field, and null removes a field."""
+    merged = dict(old)
+    for key, value in new.items():
+        if isinstance(value, dict):
+            value = _merged(old.get(key, {}), value)
+        merged[key] = value
+    return {key: value for key, value in merged.items() if value is not None}
 
 
 def _google_time(text: str) -> dict:

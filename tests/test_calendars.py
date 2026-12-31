@@ -8,7 +8,7 @@ from googleapiclient.errors import HttpError
 
 from assistant.calendars import CalendarClosed, CalendarError, Calendars
 from assistant.config import Limits
-from assistant.events import from_google
+from assistant.events import Event, from_google
 from tests.fakes import WARSAW, FakeCalendar, http_error
 
 HOME, WORK = "home@example.com", "work@example.com"
@@ -366,6 +366,260 @@ async def test_a_slow_google_is_given_up_without_a_second_try(google, waits):
         answer.set()
     assert google.calls == [("get", HOME)]
     assert waits == []
+
+
+# Writing
+
+LOST = [TimeoutError(HOME), ConnectionResetError(HOME), http_error(500), http_error(503)]
+
+
+def body(**fields: Any) -> dict:
+    times = {"start": {"date": "2027-01-04"}, "end": {"date": "2027-01-05"}}
+    return {"summary": "Dentist"} | times | fields
+
+
+async def found(calendars: Calendars, google: FakeCalendar, id: str = "e") -> Event:
+    """An event as it was read, with nothing recorded yet."""
+    event = await calendars.find(HOME, id)
+    google.calls.clear()
+    return event
+
+
+def names(google: FakeCalendar) -> list[str]:
+    return [name for name, _ in google.calls]
+
+
+async def test_a_new_event_goes_in_the_first_calendar_without_emails(calendars, google):
+    saved, event = await calendars.create("r1", body())
+    assert (saved, event.title, event.calendar_id) == ("saved", "Dentist", HOME)
+    assert len(event.id) == 32 and set(event.id) <= set("0123456789abcdef")
+    assert google.calls == [("insert", HOME)]
+    assert google.writes == [("insert", "none")]
+
+
+async def test_the_same_key_makes_one_event(calendars, google):
+    _, first = await calendars.create("r1", body())
+    saved, second = await calendars.create("r1", body())
+    assert (saved, second.id) == ("saved", first.id)
+    _, other = await calendars.create("r2", body())
+    assert other.id != first.id
+    assert len(google.events_by_id) == 2
+
+
+async def test_without_calendars_nothing_is_created(make, google):
+    with pytest.raises(CalendarClosed, match=r"docs/features\.md"):
+        await make().create("r1", body())
+    assert google.calls == []
+
+
+@pytest.mark.parametrize("error", LOST)
+async def test_an_event_saved_without_an_answer_is_found(calendars, google, error):
+    google.after["insert"] = [error]
+    saved, event = await calendars.create("r1", body())
+    assert (saved, event.title) == ("saved", "Dentist")
+    assert names(google) == ["insert", "get"]
+
+
+@pytest.mark.parametrize("error", LOST)
+async def test_an_event_that_was_not_saved_is_tried_again_after_looking(calendars, google, error):
+    google.before["insert"] = [error]
+    saved, _ = await calendars.create("r1", body())
+    assert saved == "saved"
+    assert names(google) == ["insert", "get", "list", "insert"]
+    assert len(google.events_by_id) == 1
+
+
+async def test_a_new_event_is_unknown_if_looking_fails_too(calendars, google):
+    google.after["insert"] = [TimeoutError()]
+    google.before["get"] = [TimeoutError()]
+    assert await calendars.create("r1", body()) == ("unknown", None)
+    assert names(google) == ["insert", "get"]
+
+
+async def test_a_new_event_is_unknown_if_google_never_answers(calendars, google):
+    google.before["insert"] = [TimeoutError() for _ in range(3)]
+    assert await calendars.create("r1", body()) == ("unknown", None)
+    assert names(google).count("insert") == 3
+
+
+async def test_an_id_of_a_deleted_event_is_not_used_again(calendars, google):
+    _, first = await calendars.create("r1", body())
+    google.events_by_id[first.id] = {"id": first.id, "status": "cancelled"}
+    saved, second = await calendars.create("r1", body())
+    assert saved == "saved" and second.id != first.id
+    assert google.events_by_id[second.id]["summary"] == "Dentist"
+
+
+async def test_an_id_that_is_taken_but_not_found_gives_no_second_event(calendars, google):
+    """Google may not show an event yet that it has just saved."""
+    google.before["insert"] = [http_error(409) for _ in range(3)]
+    assert await calendars.create("r1", body()) == ("unknown", None)
+    assert google.events_by_id == {}
+
+
+async def test_only_the_change_is_sent(calendars, google):
+    add(google, "e", "14:00", "15:00", location="Cafe")
+    saved, event = await calendars.patch(await found(calendars, google), {"summary": "New"})
+    assert (saved, event.title, event.place) == ("saved", "New", "Cafe")
+    assert google.calls == [("patch", HOME)]
+    assert google.writes == [("patch", "none")]
+
+
+async def test_guests_are_told_only_if_asked(calendars, google):
+    add(google, "e", "14:00", "15:00")
+    await calendars.patch(await found(calendars, google), {"summary": "New"}, tell=True)
+    assert await calendars.delete(await found(calendars, google), tell=True) == "saved"
+    assert google.writes == [("patch", "all"), ("delete", "all")]
+
+
+@pytest.mark.parametrize("name", ["patch", "delete"])
+async def test_an_event_changed_since_is_left_alone(calendars, google, name):
+    add(google, "e", "14:00", "15:00")
+    event = await found(calendars, google)
+    google.events_by_id["e"]["etag"] = "newer"
+    assert await write(calendars, name, event) == "changed_since"
+    assert names(google) == [name]
+    assert google.writes == []
+
+
+@pytest.mark.parametrize("name", ["patch", "delete"])
+async def test_an_event_deleted_since_is_reported(calendars, google, name):
+    add(google, "e", "14:00", "15:00")
+    event = await found(calendars, google)
+    del google.events_by_id["e"]
+    assert await write(calendars, name, event) == "changed_since"
+    google.calendar_error[HOME] = 404
+    with pytest.raises(CalendarClosed):
+        await write(calendars, name, event)
+
+
+async def write(calendars: Calendars, name: str, event: Event) -> str:
+    if name == "delete":
+        return await calendars.delete(event)
+    return (await calendars.patch(event, {"summary": "New"}))[0]
+
+
+@pytest.mark.parametrize("error", LOST)
+@pytest.mark.parametrize("name", ["patch", "delete"])
+async def test_a_write_saved_without_an_answer_is_not_repeated(calendars, google, name, error):
+    add(google, "e", "14:00", "15:00")
+    event = await found(calendars, google)
+    google.after[name] = [error]
+    assert await write(calendars, name, event) == "saved"
+    assert names(google).count(name) == 1
+    assert len(google.writes) == 1
+
+
+@pytest.mark.parametrize("error", LOST)
+@pytest.mark.parametrize("name", ["patch", "delete"])
+async def test_a_write_that_was_not_saved_is_tried_again(calendars, google, name, error):
+    add(google, "e", "14:00", "15:00")
+    event = await found(calendars, google)
+    google.before[name] = [error]
+    assert await write(calendars, name, event) == "saved"
+    assert names(google) == [name, "get", name]
+    assert len(google.writes) == 1
+
+
+@pytest.mark.parametrize("name", ["patch", "delete"])
+async def test_a_write_that_lands_late_is_recognised(calendars, google, name):
+    """The first try is carried out only after it was looked for, so the second is refused."""
+    add(google, "e", "14:00", "15:00")
+    event = await found(calendars, google)
+
+    def lands() -> None:
+        if name == "delete":
+            del google.events_by_id["e"]
+        else:
+            google.events_by_id["e"] |= {"summary": "New", "etag": "newer"}
+
+    google.before[name] = [TimeoutError(), lands]
+    assert await write(calendars, name, event) == "saved"
+    assert names(google).count(name) == 2
+    assert google.writes == []
+
+
+@pytest.mark.parametrize("name", ["patch", "delete"])
+async def test_a_lost_write_to_an_event_changed_since_is_unknown(calendars, google, name):
+    """Ours may have been saved before the other change."""
+    add(google, "e", "14:00", "15:00")
+    event = await found(calendars, google)
+    google.before[name] = [TimeoutError()]
+    google.events_by_id["e"] |= {"summary": "Someone else's", "etag": "newer"}
+    assert await write(calendars, name, event) == "unknown"
+    assert names(google) == [name, "get"]
+
+
+@pytest.mark.parametrize("name", ["patch", "delete"])
+@pytest.mark.parametrize("looking", [TimeoutError(), http_error(400)])
+async def test_a_write_is_unknown_if_looking_fails_too(calendars, google, name, looking):
+    add(google, "e", "14:00", "15:00")
+    event = await found(calendars, google)
+    google.after[name], google.before["get"] = [TimeoutError()], [looking]
+    assert await write(calendars, name, event) == "unknown"
+    assert names(google) == [name, "get"]
+
+
+@pytest.mark.parametrize("name", ["patch", "delete"])
+async def test_a_lost_write_stays_unknown_when_the_next_try_is_refused(calendars, google, name):
+    """The first try can still be carried out."""
+    add(google, "e", "14:00", "15:00")
+    event = await found(calendars, google)
+    google.before[name] = [TimeoutError(), http_error(403, "quotaExceeded")]
+    assert await write(calendars, name, event) == "unknown"
+
+
+@pytest.mark.parametrize("name", ["patch", "delete"])
+@pytest.mark.parametrize(("status", "reason"), BUSY)
+async def test_a_busy_google_that_saved_nothing_raises(calendars, google, name, status, reason):
+    add(google, "e", "14:00", "15:00")
+    event = await found(calendars, google)
+    google.before[name] = [http_error(status, reason) for _ in range(3)]
+    with pytest.raises(HttpError):
+        await write(calendars, name, event)
+    assert names(google).count(name) == 3
+    assert google.writes == []
+
+
+@pytest.mark.parametrize("reason", ["quotaExceeded", "dailyLimitExceeded"])
+async def test_a_used_up_quota_saves_nothing_and_is_not_tried_again(calendars, google, reason):
+    google.before["insert"] = [http_error(403, reason)]
+    with pytest.raises(HttpError):
+        await calendars.create("r1", body())
+    assert google.calls == [("insert", HOME)]
+
+
+@pytest.mark.parametrize("status", [403, 404])
+async def test_a_write_to_a_closed_calendar_says_how_to_share(calendars, google, status):
+    add(google, "e", "14:00", "15:00")
+    event = await found(calendars, google)
+    google.calendar_error[HOME] = status
+    for attempt in (
+        lambda: calendars.create("r1", body()),
+        lambda: calendars.patch(event, {"summary": "New"}),
+        lambda: calendars.delete(event),
+    ):
+        with pytest.raises(CalendarClosed) as caught:
+            await attempt()
+        assert_says_how_to_share(caught.value)
+
+
+async def test_an_unlisted_calendar_is_never_written_to(calendars, google):
+    add(google, "e", "14:00", "15:00", "other")
+    event = from_google("other", google.events_by_id["e"])
+    for name in ("patch", "delete"):
+        with pytest.raises(CalendarClosed):
+            await write(calendars, name, event)
+    assert google.calls == []
+
+
+async def test_one_occurrence_can_be_changed_and_deleted(calendars, google):
+    add_series(google)
+    changed, deleted = "s_20270105T080000Z", "s_20270106T080000Z"
+    await calendars.patch(await calendars.find(HOME, changed), {"summary": "New"})
+    assert await calendars.delete(await calendars.find(HOME, deleted)) == "saved"
+    listed, _ = await calendars.between(DAY, date(2027, 1, 7))
+    assert [e.title for e in listed] == ["s", "New", "s"]
 
 
 # The fake itself

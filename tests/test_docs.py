@@ -33,6 +33,8 @@ TOOL_SECTIONS = {
     "create_sheet_file": "Creating sheets",
     "list_events": "Google Calendar",
     "read_event": "Google Calendar",
+    "create_event": "Google Calendar",
+    "change_event": "Google Calendar",
     "remember": "Remembered facts",
     "forget": "Remembered facts",
     "ask_choice": "Chats and questions",
