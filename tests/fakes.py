@@ -1,9 +1,10 @@
 """Stand-ins for the Google services, shared by the tests. They never use the network."""
 
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from io import BytesIO
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -31,8 +32,9 @@ class FakeRequest:
         return self._action()
 
 
-def http_error(status: int) -> HttpError:
-    return HttpError(httplib2.Response({"status": str(status)}), b"{}")
+def http_error(status: int, reason: str = "") -> HttpError:
+    content = {"error": {"errors": [{"reason": reason}]}} if reason else {}
+    return HttpError(httplib2.Response({"status": str(status)}), json.dumps(content).encode())
 
 
 # --- Drive ---
@@ -404,6 +406,244 @@ def plant_sheets() -> FakeSheets:
             formula = f'=IF({following}{row}<=TODAY();"teraz";"ok")'
             fake.put(PLANTS, "Sheet1", f"{status}{row}", formula, "teraz" if due <= today else "ok")
     return fake
+
+
+# --- Calendar ---
+
+
+class FakeCalendarRequest:
+    def __init__(self, action: Callable[[dict], Any]) -> None:
+        self.headers: dict[str, str] = {}
+        self._action = action
+
+    def execute(self) -> Any:
+        return self._action(self.headers)
+
+
+class FakeCalendar:
+    """Daily and weekly series only. A moved series gives its occurrences new IDs, as Google does.
+
+    `zone` is the calendars' own. Events belong to every calendar unless they were put in one with
+    `add`. `calendar_error` holds a status that every call for that calendar gets, and `errors` are
+    raised by the next calls, one each. `calls` lists every call by name and calendar.
+    """
+
+    def __init__(
+        self,
+        events: list[dict] | None = None,
+        refuse: int = 0,
+        fail_on: str = "",
+        error: Exception | None = None,
+        ignores_etags: bool = False,
+        role: str = "writer",
+        cancelled: dict | None = None,
+    ) -> None:
+        self.events_by_id = {e["id"]: {"etag": "0", **e} for e in events or []}
+        self.moved: dict[str, dict] = {}  # occurrences changed by hand
+        self.writes: list[tuple[str, str]] = []  # what was done, and who was to be told
+        self._refuse, self._fail_on, self._error = refuse, fail_on, error
+        self._ignores_etags = ignores_etags
+        self._version = 0
+        self._role = role
+        self._cancelled = cancelled  # listed with every series, as Google may do
+        self.zone = WARSAW
+        self.page_size = 250
+        self.calls: list[tuple[str, str]] = []
+        self.calendar_error: dict[str, int] = {}
+        self.errors: list[Exception] = []
+        self._calendar_of: dict[str, str] = {}
+
+    # For tests
+
+    def add(self, calendar: str, id: str, start: str, end: str, **fields: Any) -> dict:
+        """Dates are all day, with Google's end: the day after. Times need an offset."""
+        event = {"id": id, "etag": "0", "status": "confirmed", "summary": id}
+        event |= {"start": _google_time(start), "end": _google_time(end)} | fields
+        self.events_by_id[id] = event
+        self._calendar_of[id] = calendar
+        return event
+
+    def cancel(self, occurrence_id: str) -> None:
+        """Google promises only these fields for a cancelled occurrence."""
+        event = self._find(occurrence_id)
+        kept = {k: event[k] for k in ("id", "recurringEventId", "originalStartTime")}
+        self.moved[occurrence_id] = kept | {"status": "cancelled", "etag": "1"}
+
+    # The API
+
+    def events(self) -> FakeCalendar:
+        return self
+
+    def list(self, *, calendarId: str, **options: Any) -> FakeCalendarRequest:
+        return self._request("list", calendarId, lambda _: self._listed(calendarId, **options))
+
+    def _listed(
+        self,
+        calendar: str,
+        singleEvents: bool = False,
+        orderBy: str = "",
+        showDeleted: bool = False,
+        **page: Any,
+    ) -> dict:
+        found = [
+            e
+            for id, e in self.events_by_id.items()
+            if self._calendar_of.get(id) in (None, calendar)
+        ]
+        if singleEvents:
+            found = [o for e in found for o in self._occurrences(e["id"]) or [e]]
+            # Without singleEvents, Google can list cancelled events that weren't asked for.
+            found = [e for e in found if showDeleted or e["status"] != "cancelled"]
+        if orderBy:
+            if orderBy != "startTime" or not singleEvents:
+                raise http_error(400)
+            found.sort(key=lambda e: self._time(e["start"]))
+        return {"accessRole": self._role} | self._page(found, **page)
+
+    def _page(
+        self,
+        events: list[dict],
+        timeMin: str = "",
+        timeMax: str = "",
+        maxResults: int = 250,
+        pageToken: str | None = None,
+    ) -> dict:
+        if timeMin:
+            after = datetime.fromisoformat(timeMin)
+            events = [e for e in events if self._time(e.get("end") or _planned(e)) > after]
+        if timeMax:
+            before = datetime.fromisoformat(timeMax)
+            events = [e for e in events if self._time(e.get("start") or _planned(e)) < before]
+        start = int(pageToken or 0)
+        end = start + min(self.page_size, maxResults)
+        more = {"nextPageToken": str(end)} if end < len(events) else {}
+        return {"items": [dict(e) for e in events[start:end]]} | more
+
+    def _time(self, value: dict) -> datetime:
+        if "date" in value:
+            return datetime.fromisoformat(value["date"]).replace(tzinfo=self.zone)
+        return datetime.fromisoformat(value["dateTime"])
+
+    def get(self, *, calendarId: str, eventId: str) -> FakeCalendarRequest:
+        return self._request("get", calendarId, lambda _: dict(self._find(eventId)))
+
+    def insert(self, *, calendarId: str, body: dict, sendUpdates: str) -> FakeCalendarRequest:
+        def insert(_: dict) -> dict:
+            if body["id"] in self.events_by_id:
+                raise http_error(409)
+            self.events_by_id[body["id"]] = {**body, "status": "confirmed"}
+            return self._saved("insert", sendUpdates, self.events_by_id[body["id"]])
+
+        return self._request("insert", calendarId, insert)
+
+    def patch(
+        self, *, calendarId: str, eventId: str, body: dict, sendUpdates: str
+    ) -> FakeCalendarRequest:
+        def patch(headers: dict) -> dict:
+            event = self._find(eventId)
+            self._check_etag(headers, event)
+            event = event | body
+            (self.events_by_id if eventId in self.events_by_id else self.moved)[eventId] = event
+            return self._saved("patch", sendUpdates, event)
+
+        return self._request("patch", calendarId, patch)
+
+    def delete(self, *, calendarId: str, eventId: str, sendUpdates: str) -> FakeCalendarRequest:
+        def delete(headers: dict) -> str:
+            self._check_etag(headers, self._find(eventId))
+            del self.events_by_id[eventId]
+            self.writes.append(("delete", sendUpdates))
+            return ""
+
+        return self._request("delete", calendarId, delete)
+
+    def instances(self, *, calendarId: str, eventId: str, **options: Any) -> FakeCalendarRequest:
+        return self._request("instances", calendarId, lambda _: self._instances(eventId, **options))
+
+    def _instances(self, id: str, showDeleted: bool = False, **page: Any) -> dict:
+        if id not in self.events_by_id:
+            raise http_error(404)
+        found = [e for e in self._occurrences(id) if showDeleted or e["status"] != "cancelled"]
+        return self._page(self._with_cancelled(found), **page)
+
+    def _with_cancelled(self, occurrences: list[dict]) -> list[dict]:
+        extra = []
+        if self._cancelled is not None:
+            # Google promises only these fields for a cancelled occurrence.
+            for occurrence in self.moved.values():
+                kept = {k: occurrence[k] for k in ("id", "recurringEventId", "originalStartTime")}
+                extra.append(kept | {"status": "cancelled"} | self._cancelled)
+        listed = {event["id"] for event in extra}
+        return [e for e in occurrences if e["id"] not in listed] + extra
+
+    def _request(
+        self, name: str, calendar: str, action: Callable[[dict], Any]
+    ) -> FakeCalendarRequest:
+        def run(headers: dict) -> Any:
+            self.calls.append((name, calendar))
+            if self.errors:
+                raise self.errors.pop(0)
+            if calendar in self.calendar_error:
+                raise http_error(self.calendar_error[calendar])
+            if self._refuse:
+                raise http_error(self._refuse)
+            if name == self._fail_on:
+                raise self._error or http_error(500)
+            return action(headers)
+
+        return FakeCalendarRequest(run)
+
+    def _check_etag(self, headers: dict, event: dict) -> None:
+        if not self._ignores_etags and headers.get("If-Match", event["etag"]) != event["etag"]:
+            raise http_error(412)
+
+    def _saved(self, name: str, told: str, event: dict) -> dict:
+        self._version += 1
+        event["etag"] = str(self._version)
+        self.writes.append((name, told))
+        return dict(event)
+
+    def _find(self, id: str) -> dict:
+        if id in self.events_by_id:
+            return self.events_by_id[id]
+        for occurrence in self._occurrences(id.partition("_")[0]):
+            if occurrence["id"] == id:
+                return occurrence
+        raise http_error(404)
+
+    def _occurrences(self, id: str) -> list[dict]:
+        series = self.events_by_id.get(id, {})
+        if "recurrence" not in series:
+            return []
+        rule = dict(p.split("=") for p in series["recurrence"][0].removeprefix("RRULE:").split(";"))
+        zone = series["start"].get("timeZone", "UTC")
+        first, last = (
+            datetime.fromisoformat(series[key]["dateTime"]).astimezone(ZoneInfo(zone))
+            for key in ("start", "end")
+        )
+        step = {"DAILY": timedelta(days=1), "WEEKLY": timedelta(weeks=1)}[rule["FREQ"]]
+        found = []
+        for number in range(int(rule.get("COUNT", 52))):
+            start = first + number * step
+            stamp = f"{start.astimezone(UTC):%Y%m%dT%H%M%SZ}"
+            if stamp > rule.get("UNTIL", "9"):
+                break
+            at = {"dateTime": start.isoformat(), "timeZone": zone}
+            end = {"dateTime": (last + number * step).isoformat(), "timeZone": zone}
+            occurrence = {k: v for k, v in series.items() if k != "recurrence"}
+            occurrence |= {"id": f"{id}_{stamp}", "status": "confirmed", "etag": "0"}
+            occurrence |= {"start": at, "end": end, "recurringEventId": id, "originalStartTime": at}
+            found.append(self.moved.get(occurrence["id"], occurrence))
+        return found
+
+
+def _google_time(text: str) -> dict:
+    return {"dateTime": text} if "T" in text else {"date": text}
+
+
+def _planned(occurrence: dict) -> dict:
+    """The only time that Google promises for a cancelled occurrence."""
+    return occurrence["originalStartTime"]
 
 
 # --- Telegram ---

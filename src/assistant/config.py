@@ -81,7 +81,8 @@ class Settings:
     drive_user_token: str | None = field(default=None, repr=False)
     limits: Limits = field(default_factory=Limits)
     # New events go in the first. None means the calendar is not set up.
-    calendar_ids: tuple[str, ...] = ()
+    # Hidden like the secrets, because an ID is often an email address.
+    calendar_ids: tuple[str, ...] = field(default=(), repr=False)
     # The bot's own address, which the calendars are shared with.
     assistant_email: str = ""
 
@@ -137,7 +138,7 @@ def _calendar_ids(env: Mapping[str, str], key: str) -> tuple[str, ...]:
         ids = None
     if not isinstance(ids, list) or not all(isinstance(i, str) and i.strip() for i in ids):
         raise ValueError(f"{key} must be a JSON list of calendar IDs")
-    return tuple(dict.fromkeys(ids))
+    return tuple(dict.fromkeys(i.strip() for i in ids))
 
 
 def _integer(env: Mapping[str, str], key: str) -> int:

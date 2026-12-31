@@ -1,145 +1,13 @@
 """scripts/calendar_access_test.py, on a calendar in memory."""
 
-from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 from calendar_access_test import GUEST_TITLE, TITLE, Finding, _Calendar, check, check_guest, show
 from push_secrets import ScriptError
 
-from tests.fakes import http_error
-
-
-class Request:
-    def __init__(self, action: Callable[[dict], Any]) -> None:
-        self.headers: dict[str, str] = {}
-        self._action = action
-
-    def execute(self) -> Any:
-        return self._action(self.headers)
-
-
-class FakeCalendar:
-    """Weekly series only. A moved series gives its occurrences new IDs, as Google may do."""
-
-    def __init__(
-        self,
-        events: list[dict] | None = None,
-        refuse: int = 0,
-        fail_on: str = "",
-        error: Exception | None = None,
-        ignores_etags: bool = False,
-        role: str = "writer",
-        cancelled: dict | None = None,
-    ) -> None:
-        self.events_by_id = {e["id"]: {"etag": "0", **e} for e in events or []}
-        self.moved: dict[str, dict] = {}  # occurrences changed by hand
-        self.writes: list[tuple[str, str]] = []  # what was done, and who was to be told
-        self._refuse, self._fail_on, self._error = refuse, fail_on, error
-        self._ignores_etags = ignores_etags
-        self._version = 0
-        self._role = role
-        self._cancelled = cancelled  # listed with every series, as Google may do
-
-    def events(self) -> FakeCalendar:
-        return self
-
-    def list(self, *, calendarId: str, **_: Any) -> Request:
-        return self._request("list", lambda _: self._listed())
-
-    def _listed(self) -> dict:
-        return {"accessRole": self._role, "items": [*self.events_by_id.values()]}
-
-    def get(self, *, calendarId: str, eventId: str) -> Request:
-        return self._request("get", lambda _: dict(self._find(eventId)))
-
-    def insert(self, *, calendarId: str, body: dict, sendUpdates: str) -> Request:
-        def insert(_: dict) -> dict:
-            if body["id"] in self.events_by_id:
-                raise http_error(409)
-            self.events_by_id[body["id"]] = {**body, "status": "confirmed"}
-            return self._saved("insert", sendUpdates, self.events_by_id[body["id"]])
-
-        return self._request("insert", insert)
-
-    def patch(self, *, calendarId: str, eventId: str, body: dict, sendUpdates: str) -> Request:
-        def patch(headers: dict) -> dict:
-            event = self._find(eventId)
-            self._check_etag(headers, event)
-            event = event | body
-            (self.events_by_id if eventId in self.events_by_id else self.moved)[eventId] = event
-            return self._saved("patch", sendUpdates, event)
-
-        return self._request("patch", patch)
-
-    def delete(self, *, calendarId: str, eventId: str, sendUpdates: str) -> Request:
-        def delete(headers: dict) -> str:
-            self._check_etag(headers, self._find(eventId))
-            del self.events_by_id[eventId]
-            self.writes.append(("delete", sendUpdates))
-            return ""
-
-        return self._request("delete", delete)
-
-    def instances(self, *, calendarId: str, eventId: str, **_: Any) -> Request:
-        return self._request("instances", lambda _: self._with_cancelled(eventId))
-
-    def _with_cancelled(self, id: str) -> dict:
-        extra = []
-        if self._cancelled is not None:
-            # Google promises only these fields for a cancelled occurrence.
-            for occurrence in self.moved.values():
-                kept = {k: occurrence[k] for k in ("id", "recurringEventId", "originalStartTime")}
-                extra.append(kept | {"status": "cancelled"} | self._cancelled)
-        listed = {event["id"] for event in extra}
-        return {"items": [e for e in self._occurrences(id) if e["id"] not in listed] + extra}
-
-    def _request(self, name: str, action: Callable[[dict], Any]) -> Request:
-        def run(headers: dict) -> Any:
-            if self._refuse:
-                raise http_error(self._refuse)
-            if name == self._fail_on:
-                raise self._error or http_error(500)
-            return action(headers)
-
-        return Request(run)
-
-    def _check_etag(self, headers: dict, event: dict) -> None:
-        if not self._ignores_etags and headers.get("If-Match", event["etag"]) != event["etag"]:
-            raise http_error(412)
-
-    def _saved(self, name: str, told: str, event: dict) -> dict:
-        self._version += 1
-        event["etag"] = str(self._version)
-        self.writes.append((name, told))
-        return dict(event)
-
-    def _find(self, id: str) -> dict:
-        if id in self.events_by_id:
-            return self.events_by_id[id]
-        for occurrence in self._occurrences(id.partition("_")[0]):
-            if occurrence["id"] == id:
-                return occurrence
-        raise http_error(404)
-
-    def _occurrences(self, id: str) -> list[dict]:
-        if id not in self.events_by_id:
-            return []
-        series = self.events_by_id[id]
-        rule = dict(p.split("=") for p in series["recurrence"][0].removeprefix("RRULE:").split(";"))
-        first = datetime.fromisoformat(series["start"]["dateTime"])
-        found = []
-        for week in range(int(rule.get("COUNT", 52))):
-            start = first + timedelta(weeks=week)
-            stamp = f"{start:%Y%m%dT%H%M%SZ}"
-            if stamp > rule.get("UNTIL", "9"):
-                break
-            at = {"dateTime": start.isoformat(), "timeZone": "UTC"}
-            occurrence = {"id": f"{id}_{stamp}", "status": "confirmed", "start": at, "etag": "0"}
-            occurrence |= {"recurringEventId": id, "originalStartTime": at}
-            found.append(self.moved.get(occurrence["id"], occurrence))
-        return found
+from tests.fakes import FakeCalendar, FakeCalendarRequest, http_error
 
 
 def _raise(error: Exception) -> None:
@@ -250,10 +118,10 @@ def test_a_deletion_that_fails_once_is_tried_again(error, capsys):
     calendar = FakeCalendar()
     delete, tries = calendar.delete, []
 
-    def fails_once(**request: Any) -> Request:
+    def fails_once(**request: Any) -> FakeCalendarRequest:
         tries.append(request["eventId"])
         if len(tries) == 1:
-            return Request(lambda _: _raise(error))
+            return FakeCalendarRequest(lambda _: _raise(error))
         return delete(**request)
 
     calendar.delete = fails_once

@@ -102,6 +102,16 @@ def test_a_calendar_listed_twice_counts_once():
     assert Settings.from_env(env).calendar_ids == ("b", "a")
 
 
+def test_spaces_around_a_calendar_id_are_removed():
+    env = FULL_ENV | {"CALENDAR_IDS": '[" b ", "a\\n", "b"]'}
+    assert Settings.from_env(env).calendar_ids == ("b", "a")
+
+
+def test_repr_hides_calendar_ids():
+    env = FULL_ENV | {"CALENDAR_IDS": '["ada@example.com"]'}
+    assert "ada@example.com" not in repr(Settings.from_env(env))
+
+
 def test_the_assistants_address_is_read():
     address = "assistant@PROJECT_ID.iam.gserviceaccount.com"
     assert Settings.from_env(FULL_ENV | {"ASSISTANT_EMAIL": address}).assistant_email == address
