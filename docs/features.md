@@ -111,7 +111,7 @@ Jarvis suggests a name and columns for a new sheet, with **Create** and **Change
 
 Jarvis answers questions about the events in the calendars that you share with it: what is on a day, in a week or between other dates, and an event's details, such as its place, description and guests. Repeating events are listed on each of their days. Events that you declined and working locations are left out.
 
-It also creates events, once or repeating, and changes an event's title, time, place or description. New events go in the first calendar in `calendar_ids`. A clear request is saved without asking. An event lasts one hour if you don't say when it ends, and keeps its length if you only move its start. Nothing is saved if the event changed since Jarvis read it.
+It also creates events, once or repeating, and changes an event's title, time, place or description. New events go in the first calendar in `calendar_ids`. A clear request is saved without asking. An event lasts one hour if you don't say when it ends, and keeps its length if you only move its start. Nothing is saved if the event changed since Jarvis read it. If Google fails and Jarvis can't confirm whether an event was saved, it says so and asks you to check the calendar.
 
 **Try it:** "What's my schedule for today?", "Am I free on Friday afternoon?", "Who is coming to the review?", "Add the dentist on Friday at 14:00", "Move the dentist to 15:00", "Yoga every Monday at 18:00 until June"
 

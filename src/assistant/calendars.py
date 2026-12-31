@@ -33,8 +33,10 @@ SERVICE_OFF = "The Google Calendar service isn't switched on in the bot's projec
 # changed_since: nothing was saved, because the event is no longer as it was read.
 # unknown: it may have been saved, and that couldn't be checked.
 type Saved = Literal["saved", "changed_since", "unknown"]
-# What a look at the event after a failed try shows. None: that try saved nothing so far.
+# What the event shows after a failed try. None: it is still as it was before.
 type Seen = tuple[Saved, Event | None] | None
+# Is given whether an earlier write may have been saved, and then changed by someone else.
+type Look = Callable[[bool], Awaitable[Seen]]
 
 
 class CalendarError(Exception):
@@ -132,7 +134,9 @@ class Calendars:
                 break
         return sorted(found, key=self._order)[:limit], len(found) > limit
 
-    # Writing. These raise an error only if nothing was saved.
+    # Writing. These raise an error only if nothing was saved: Google said no, or that there were
+    # too many requests. After a server error or no answer, the result is unknown unless the event
+    # shows what happened.
 
     async def create(self, key: str, body: dict) -> tuple[Saved, Event | None]:
         """In the first calendar. A `key` makes a second event only if its first was deleted."""
@@ -157,16 +161,18 @@ class Calendars:
                 ),
             )
 
-        async def look() -> Seen:
+        async def look(in_doubt: bool) -> Seen:
             now = await self.find(id, event.id)
             if now and has_values(now, body):
                 return "saved", now
-            return None if now and now.etag == event.etag else ("unknown", None)
+            if now and now.etag == event.etag:
+                return None
+            return "unknown" if in_doubt else "changed_since", None
 
         return await self._write(id, request, look)
 
     async def delete(self, event: Event, tell: bool = False) -> Saved:
-        """`tell` makes Google email the guests."""
+        """`tell` makes Google email the guests. `saved` also if the event was already gone."""
         id = self.require(event.calendar_id)
 
         def request() -> Any:
@@ -177,11 +183,13 @@ class Calendars:
                 ),
             )
 
-        async def look() -> Seen:
+        async def look(in_doubt: bool) -> Seen:
             now = await self.find(id, event.id)
             if now is None:
                 return "saved", None
-            return None if now.etag == event.etag else ("unknown", None)
+            if now.etag == event.etag:
+                return None
+            return "unknown" if in_doubt else "changed_since", None
 
         saved, _ = await self._write(id, request, look)
         return saved
@@ -195,7 +203,7 @@ class Calendars:
                 calendarId=id, body=body | {"id": event_id}, sendUpdates=_who(False)
             )
 
-        async def look() -> Seen:
+        async def look(_: bool) -> Seen:
             item = await self._item(id, event_id)
             if item is None:
                 return None
@@ -209,16 +217,15 @@ class Calendars:
         self,
         calendar_id: str,
         request: Callable[[], Any],
-        look: Callable[[], Awaitable[Seen]],
+        look: Look,
     ) -> tuple[Saved, Event | None]:
         """A try that fails may still have been saved, so `look` comes before the next one.
 
-        A try without an answer can even be carried out later. The next one is safe all the same,
-        because Google refuses an outdated version and a used ID. But if none of them is confirmed,
-        the result stays unknown.
+        Without an answer, or after a server error, a try can even be carried out later. The next
+        one is safe all the same, because Google refuses an outdated version and a used ID. But if
+        none of them is confirmed, the result stays unknown.
         """
-        in_doubt = False  # a try may have been saved
-        unanswered = False  # and may still be, or what Google says doesn't fit what is there
+        in_doubt = False
         for wait in (*WAITS, None):
             try:
                 item = await call_google(request(), self._seconds)
@@ -228,23 +235,22 @@ class Calendars:
             status = failure.status_code if isinstance(failure, HttpError) else None
             refused = status is not None and status < 500 and status != TAKEN
             in_doubt = in_doubt or not refused
-            unanswered = unanswered or status in (None, TAKEN, CHANGED)
-            if in_doubt:
+            # httplib2 can send a request twice by itself, and show only the refusal of the second.
+            if in_doubt or status in (CHANGED, *GONE):
                 try:
-                    seen = await look()
-                except Exception:
+                    seen = await look(in_doubt)
+                except Exception as error:
+                    if isinstance(error, CalendarClosed) and status in GONE and not in_doubt:
+                        raise  # That is why Google didn't find the event.
                     return "unknown", None
                 if seen:
                     return seen
-            elif status == CHANGED:
-                return "changed_since", None
-            elif status in GONE:
-                await self._check_open(calendar_id)
-                return "changed_since", None
+                if not in_doubt:
+                    return "changed_since", None
             if wait is None or (refused and not _is_busy(failure)):
                 break
             await self._sleep(wait)
-        if unanswered:
+        if in_doubt:
             return "unknown", None
         self._raise_if_closed(calendar_id, failure)
         raise failure

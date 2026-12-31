@@ -259,7 +259,10 @@ async def _save(
         saved, event = await writing
         if event is not None:
             when = show_when(event, ctx.owner.time_zone)
-            await _record(ctx, f"{verb} the event {event.title}, {when}.")
+            kind, first = ("repeating event", "first ") if event.rule else ("event", "")
+            await _record(ctx, f"{verb} the {kind} {event.title}, {first}{when}.")
+        elif saved == "unknown":
+            await _record(ctx, f"{what}: I couldn't confirm whether it was saved. Please check.")
     except asyncio.CancelledError:
         with suppress(TimeoutError):
             async with asyncio.timeout(RECORD_SECONDS):
@@ -271,15 +274,13 @@ async def _save(
         # Only the type: the message can quote the calendar's ID.
         logger.warning("Run %s: an event was not saved: %s", ctx.run_id, type(error).__name__)
         raise ToolError(
-            "Google Calendar refused it or isn't available. Nothing was saved. Tell them to try "
-            "again later."
+            "Google Calendar refused it. Nothing was saved. Tell them to try again later."
         ) from None
     if event is not None:
         described = _describe(event, _calendars(ctx).ids, ctx.owner.time_zone)
         return ToolOutcome(f"Saved. {_json(described)}")
     if saved == "changed_since":
         raise ToolError(READ_AGAIN)
-    await _record(ctx, f"{what}: I couldn't confirm whether it was saved. Please check.")
     raise ToolError(
         "I couldn't confirm whether this was saved. Don't repeat it. Look with list_events, and "
         "tell them if it is still unclear."

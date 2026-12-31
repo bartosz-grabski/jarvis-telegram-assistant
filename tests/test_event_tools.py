@@ -362,7 +362,7 @@ async def test_a_new_event_lasts_an_hour_in_the_first_calendar(call, google, act
     assert await actions() == [f"Created the event Dentist, {DAY} 14:00-15:00."]
 
 
-async def test_a_new_event_with_everything(call, google):
+async def test_a_new_event_with_everything(call, google, actions):
     event = await saved(
         call(
             "create_event",
@@ -378,6 +378,7 @@ async def test_a_new_event_with_everything(call, google):
     item = google.events_by_id[event["id"]]
     assert (item["location"], item["description"]) == ("Gym", "Bring a towel")
     assert item["recurrence"] == ["RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=4"]
+    assert await actions() == [f"Created the repeating event Class, first {DAY} 18:00-19:30."]
 
 
 async def test_a_new_all_day_event_ends_on_the_last_day_given(call, google):
@@ -426,6 +427,13 @@ async def test_an_unknown_result_is_not_called_saved(call, google, actions):
     assert "couldn't confirm" in content and "Don't repeat" in content and HOME not in content
     [action] = await actions()
     assert "Dentist" in action and "couldn't confirm" in action
+
+
+async def test_a_google_that_keeps_failing_is_not_said_to_have_saved_nothing(call, google, actions):
+    google.before["insert"] = [http_error(504) for _ in range(3)]
+    content = await error(call("create_event", title="Dentist", start=DAY))
+    assert "couldn't confirm" in content and "Nothing was saved" not in content
+    assert len(await actions()) == 1
 
 
 @pytest.mark.parametrize("reason", ["quotaExceeded", "rateLimitExceeded"])
@@ -661,6 +669,28 @@ async def test_a_stop_while_changing_is_recorded(call, google, actions):
     add(google, "e", summary="Dentist")
     fields = {"calendar": 1, "id": "e", "version": (await details(call, "e"))["version"]}
     await stopped_during(google, "patch", call("change_event", **fields, title="New"))
+    [action] = await actions()
+    assert "Dentist" in action and "may have been saved" in action
+
+
+async def test_a_stop_while_recording_an_unknown_result_is_recorded(
+    call, google, store, actions, monkeypatch
+):
+    google.after["insert"], google.before["get"] = [TimeoutError()], [TimeoutError()]
+    record, reached = store.record_action, asyncio.Event()
+
+    async def hang(*_: Any) -> None:
+        monkeypatch.setattr(store, "record_action", record)
+        reached.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(store, "record_action", hang)
+    task = asyncio.create_task(call("create_event", title="Dentist", start=DAY))
+    async with asyncio.timeout(5):
+        await reached.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
     [action] = await actions()
     assert "Dentist" in action and "may have been saved" in action
 
