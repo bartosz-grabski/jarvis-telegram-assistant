@@ -88,8 +88,10 @@ def _end(start: datetime | date, value: dict | None) -> datetime | date:
     if value is None:
         return start
     end = _time(value)
-    # Google stores the day after the last one.
-    return end if isinstance(end, datetime) else end - timedelta(days=1)
+    if not isinstance(end, datetime):
+        end -= timedelta(days=1)  # Google stores the day after the last one.
+    # An event without a length would otherwise end before it starts.
+    return max(start, end)
 
 
 def midnight(day: date, zone: ZoneInfo) -> datetime:

@@ -423,9 +423,9 @@ class FakeCalendarRequest:
 class FakeCalendar:
     """Daily and weekly series only. A moved series gives its occurrences new IDs, as Google does.
 
-    `zone` is the calendars' own. Events belong to every calendar unless they were put in one with
-    `add`. `calendar_error` holds a status that every call for that calendar gets, and `errors` are
-    raised by the next calls, one each. `calls` lists every call by name and calendar.
+    `zone` is the calendars' own. Events given at the start belong to every calendar.
+    `calendar_error` holds a status that every call for that calendar gets, and `errors` are raised
+    by the next calls, one each. `calls` lists every call by name and calendar.
     """
 
     def __init__(
@@ -485,11 +485,7 @@ class FakeCalendar:
         showDeleted: bool = False,
         **page: Any,
     ) -> dict:
-        found = [
-            e
-            for id, e in self.events_by_id.items()
-            if self._calendar_of.get(id) in (None, calendar)
-        ]
+        found = [e for id, e in self.events_by_id.items() if self._belongs(id, calendar)]
         if singleEvents:
             found = [o for e in found for o in self._occurrences(e["id"]) or [e]]
             # Without singleEvents, Google can list cancelled events that weren't asked for.
@@ -525,13 +521,14 @@ class FakeCalendar:
         return datetime.fromisoformat(value["dateTime"])
 
     def get(self, *, calendarId: str, eventId: str) -> FakeCalendarRequest:
-        return self._request("get", calendarId, lambda _: dict(self._find(eventId)))
+        return self._request("get", calendarId, lambda _: dict(self._in(calendarId, eventId)))
 
     def insert(self, *, calendarId: str, body: dict, sendUpdates: str) -> FakeCalendarRequest:
         def insert(_: dict) -> dict:
             if body["id"] in self.events_by_id:
                 raise http_error(409)
             self.events_by_id[body["id"]] = {**body, "status": "confirmed"}
+            self._calendar_of[body["id"]] = calendarId
             return self._saved("insert", sendUpdates, self.events_by_id[body["id"]])
 
         return self._request("insert", calendarId, insert)
@@ -540,7 +537,7 @@ class FakeCalendar:
         self, *, calendarId: str, eventId: str, body: dict, sendUpdates: str
     ) -> FakeCalendarRequest:
         def patch(headers: dict) -> dict:
-            event = self._find(eventId)
+            event = self._in(calendarId, eventId)
             self._check_etag(headers, event)
             event = event | body
             (self.events_by_id if eventId in self.events_by_id else self.moved)[eventId] = event
@@ -550,7 +547,7 @@ class FakeCalendar:
 
     def delete(self, *, calendarId: str, eventId: str, sendUpdates: str) -> FakeCalendarRequest:
         def delete(headers: dict) -> str:
-            self._check_etag(headers, self._find(eventId))
+            self._check_etag(headers, self._in(calendarId, eventId))
             del self.events_by_id[eventId]
             self.writes.append(("delete", sendUpdates))
             return ""
@@ -558,11 +555,13 @@ class FakeCalendar:
         return self._request("delete", calendarId, delete)
 
     def instances(self, *, calendarId: str, eventId: str, **options: Any) -> FakeCalendarRequest:
-        return self._request("instances", calendarId, lambda _: self._instances(eventId, **options))
+        return self._request(
+            "instances", calendarId, lambda _: self._instances(calendarId, eventId, **options)
+        )
 
-    def _instances(self, id: str, showDeleted: bool = False, **page: Any) -> dict:
-        if id not in self.events_by_id:
-            raise http_error(404)
+    def _instances(self, calendar: str, id: str, showDeleted: bool = False, **page: Any) -> dict:
+        if "recurrence" not in self._in(calendar, id):
+            raise http_error(400)
         found = [e for e in self._occurrences(id) if showDeleted or e["status"] != "cancelled"]
         return self._page(self._with_cancelled(found), **page)
 
@@ -602,6 +601,15 @@ class FakeCalendar:
         event["etag"] = str(self._version)
         self.writes.append((name, told))
         return dict(event)
+
+    def _belongs(self, id: str, calendar: str) -> bool:
+        return self._calendar_of.get(id) in (None, calendar)
+
+    def _in(self, calendar: str, id: str) -> dict:
+        event = self._find(id)
+        if not self._belongs(event.get("recurringEventId", id), calendar):
+            raise http_error(404)
+        return event
 
     def _find(self, id: str) -> dict:
         if id in self.events_by_id:

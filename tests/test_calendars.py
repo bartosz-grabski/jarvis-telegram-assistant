@@ -8,6 +8,7 @@ from googleapiclient.errors import HttpError
 
 from assistant.calendars import CalendarClosed, CalendarError, Calendars
 from assistant.config import Limits
+from assistant.events import from_google
 from tests.fakes import WARSAW, FakeCalendar, http_error
 
 HOME, WORK = "home@example.com", "work@example.com"
@@ -73,6 +74,9 @@ async def test_an_unlisted_calendar_is_never_called(calendars, google):
     google.add("other", "e", "2027-01-04", "2027-01-05")
     with pytest.raises(CalendarClosed):
         await calendars.find("other", "e")
+    series = from_google("other", google.events_by_id["e"])
+    with pytest.raises(CalendarClosed):
+        await calendars.occurrences(series, datetime(2027, 1, 4, tzinfo=WARSAW))
     assert google.calls == []
 
 
@@ -117,6 +121,12 @@ async def test_working_location_and_declined_events_are_left_out(calendars, goog
     google.add(HOME, "office", "2027-01-04", "2027-01-05", eventType="workingLocation")
     google.add(HOME, "birthday", "2027-01-04", "2027-01-05", eventType="birthday")
     assert await ids(calendars) == ["birthday", "accepted"]
+
+
+async def test_an_all_day_event_without_a_length_is_listed(calendars, google):
+    google.zone = ZoneInfo("America/New_York")  # its midnight is within the Warsaw day
+    google.add(HOME, "odd", "2027-01-04", "2027-01-04")
+    assert await ids(calendars) == ["odd"]
 
 
 async def test_a_series_is_listed_as_its_occurrences(calendars, google):
@@ -246,11 +256,12 @@ async def test_occurrences_from_a_time_on(calendars, google):
     google.cancel("s_20270106T080000Z")
     series = await calendars.find(HOME, "s")
     since = datetime(2027, 1, 5, tzinfo=WARSAW)
-    found = await calendars.occurrences(series, since)
+    found, cut_off = await calendars.occurrences(series, since)
+    assert not cut_off
     assert [e.id for e in found] == ["s_20270105T080000Z", "s_20270107T080000Z"]
     assert {e.series_id for e in found} == {"s"}
 
-    found = await calendars.occurrences(series, since, cancelled=True)
+    found, _ = await calendars.occurrences(series, since, cancelled=True)
     assert [(e.start.day, e.cancelled) for e in found] == [(5, False), (6, True), (7, False)]
 
 
@@ -260,18 +271,29 @@ async def test_a_cancelled_occurrence_that_was_not_asked_for_is_left_out():
     google.moved["s_20270105T080000Z"] = dict(google._find("s_20270105T080000Z"))
     calendars = Calendars(google, [HOME], BOT, 15, WARSAW)
     series = await calendars.find(HOME, "s")
-    found = await calendars.occurrences(series, datetime(2027, 1, 4, tzinfo=WARSAW))
+    found, _ = await calendars.occurrences(series, datetime(2027, 1, 4, tzinfo=WARSAW))
     assert [e.start.day for e in found] == [4, 6, 7]
 
 
-async def test_a_series_without_an_end_gives_only_the_first_occurrences(make, google):
+@pytest.mark.parametrize("page_size", [250, 3, 2])
+@pytest.mark.parametrize(("count", "cut"), [(2, False), (3, False), (4, True), (9, True)])
+async def test_occurrences_say_whether_some_were_left_out(make, google, page_size, count, cut):
+    google.page_size = page_size
+    add_series(google, f"FREQ=DAILY;COUNT={count}")
+    calendars = make(HOME, calendar_events=3)
+    series = await calendars.find(HOME, "s")
+    found, cut_off = await calendars.occurrences(series, datetime(2027, 1, 4, tzinfo=WARSAW))
+    assert (len(found), cut_off) == (min(count, 3), cut)
+
+
+async def test_a_series_without_an_end_is_not_read_to_the_last_page(make, google):
     google.page_size = 2
     add_series(google, "FREQ=WEEKLY")
     calendars = make(HOME, calendar_events=3)
     series = await calendars.find(HOME, "s")
     google.calls.clear()
-    found = await calendars.occurrences(series, datetime(2027, 1, 4, tzinfo=WARSAW))
-    assert [e.start.day for e in found] == [4, 11, 18]
+    _, cut_off = await calendars.occurrences(series, datetime(2027, 1, 4, tzinfo=WARSAW))
+    assert cut_off
     assert len(google.calls) == 2
 
 
@@ -280,7 +302,7 @@ async def test_a_deleted_series_has_no_occurrences(calendars, google):
     series = await calendars.find(HOME, "s")
     del google.events_by_id["s"]
     since = datetime(2027, 1, 4, tzinfo=WARSAW)
-    assert await calendars.occurrences(series, since) == []
+    assert await calendars.occurrences(series, since) == ([], False)
     google.calendar_error[HOME] = 404
     with pytest.raises(CalendarClosed):
         await calendars.occurrences(series, since)
@@ -319,3 +341,48 @@ async def test_a_refusal_is_not_tried_again(calendars, google, waits):
         await calendars.find(HOME, "e")
     assert len(google.calls) == 1
     assert waits == []
+
+
+@pytest.mark.parametrize("reason", ["quotaExceeded", "dailyLimitExceeded"])
+async def test_a_used_up_quota_is_not_taken_for_a_missing_share(calendars, google, waits, reason):
+    for read in (lambda: calendars.find(HOME, "e"), lambda: calendars.between(DAY, DAY)):
+        google.errors = [http_error(403, reason)]
+        with pytest.raises(HttpError):
+            await read()
+    assert waits == []
+
+
+async def test_a_slow_google_is_given_up_without_a_second_try(google, waits):
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    answer = threading.Event()
+    google._in = lambda *_: answer.wait(5)
+    calendars = Calendars(google, [HOME], BOT, 0.01, WARSAW, sleep=sleep)
+    try:
+        with pytest.raises(TimeoutError):
+            await calendars.find(HOME, "e")
+    finally:
+        answer.set()
+    assert google.calls == [("get", HOME)]
+    assert waits == []
+
+
+# The fake itself
+
+
+@pytest.mark.parametrize("name", ["get", "patch", "delete", "instances"])
+@pytest.mark.parametrize("id", ["s", "s_20270104T080000Z", "new"])
+def test_the_fake_finds_an_event_only_in_its_own_calendar(google, name, id):
+    add_series(google)
+    body = {"id": "new", "start": {"date": "2027-01-04"}, "end": {"date": "2027-01-05"}}
+    google.insert(calendarId=HOME, body=body, sendUpdates="none").execute()
+    google.writes.clear()
+    options = {"patch": {"body": {}, "sendUpdates": "none"}, "delete": {"sendUpdates": "none"}}
+    request = getattr(google, name)(calendarId=WORK, eventId=id, **options.get(name, {}))
+    with pytest.raises(HttpError) as caught:
+        request.execute()
+    assert caught.value.status_code == 404
+    assert google.writes == []
+    listed = google.list(calendarId=WORK).execute()["items"]
+    assert listed == []

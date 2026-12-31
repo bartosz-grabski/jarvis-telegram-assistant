@@ -18,6 +18,7 @@ from assistant.events import Event, days_of, from_google, midnight, starts_at
 
 WAITS = (1, 2)  # seconds before the second and the third try
 TOO_FAST = (b'"rateLimitExceeded"', b'"userRateLimitExceeded"')
+USED_UP = (b'"quotaExceeded"', b'"dailyLimitExceeded"')
 SWITCHED_OFF = (b'"accessNotConfigured"', b'"SERVICE_DISABLED"')
 GONE = (404, 410)
 DEFAULT_LIMITS = Limits()
@@ -87,16 +88,17 @@ class Calendars:
 
     async def occurrences(
         self, series: Event, since: datetime, cancelled: bool = False
-    ) -> list[Event]:
-        """Those that end after `since`, in order of start, or none if the series was deleted.
+    ) -> tuple[list[Event], bool]:
+        """Those that end after `since`, in order of start, and whether some were left out.
 
-        At most `calendar_events` of them, because a series may have no end.
+        At most `calendar_events` of them, because a series may have no end. Google promises no
+        order, so those left out aren't always the last. A deleted series gives an empty list.
         """
         id = self.require(series.calendar_id)
         limit = self._limits.calendar_events
         found: list[Event] = []
         token = None
-        while len(found) < limit:
+        while len(found) <= limit:
             request = self._service.events().instances(
                 calendarId=id,
                 eventId=series.id,
@@ -106,14 +108,14 @@ class Calendars:
             )
             page = await self._call_for_event(id, request)
             if page is None:
-                return []
+                return [], False
             events = [from_google(id, item) for item in page.get("items", [])]
             # Google can list cancelled ones that weren't asked for.
             found += [event for event in events if cancelled or not event.cancelled]
             token = page.get("nextPageToken")
             if not token:
                 break
-        return sorted(found, key=self._order)[:limit]
+        return sorted(found, key=self._order)[:limit], len(found) > limit
 
     async def _between(self, id: str, first: date, last: date) -> list[Event]:
         """Stops once there are more than can be shown."""
@@ -179,9 +181,9 @@ class Calendars:
 
     def _raise_if_closed(self, calendar_id: str, error: HttpError) -> None:
         """Without Google's error, which quotes the ID."""
-        if _is_busy(error) or error.status_code not in (403, *GONE):
+        if error.status_code not in (403, *GONE) or _has_reason(error, TOO_FAST + USED_UP):
             return
-        if any(reason in error.content for reason in SWITCHED_OFF):
+        if _has_reason(error, SWITCHED_OFF):
             raise CalendarClosed(SERVICE_OFF) from None
         number = self._ids.index(calendar_id) + 1
         raise CalendarClosed(
@@ -190,7 +192,11 @@ class Calendars:
         ) from None
 
 
+def _has_reason(error: HttpError, reasons: Sequence[bytes]) -> bool:
+    return any(reason in error.content for reason in reasons)
+
+
 def _is_busy(error: HttpError) -> bool:
     if error.status_code == 403:
-        return any(reason in error.content for reason in TOO_FAST)
+        return _has_reason(error, TOO_FAST)
     return error.status_code == 429 or error.status_code >= 500

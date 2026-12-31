@@ -44,6 +44,12 @@ def test_an_all_day_event_ends_on_its_real_last_day():
     assert (found.start, found.end) == (date(2027, 1, 4), date(2027, 1, 5))
 
 
+def test_an_all_day_event_without_a_length_lasts_one_day():
+    found = event("2027-01-04", "2027-01-04")
+    assert (found.start, found.end) == (date(2027, 1, 4), date(2027, 1, 4))
+    assert days_of(found, WARSAW) == [date(2027, 1, 4)]
+
+
 @pytest.mark.parametrize("fields", [{"summary": ""}, {"summary": None}])
 def test_a_missing_title_is_said(fields):
     assert timed(**fields).title == "(no title)"
