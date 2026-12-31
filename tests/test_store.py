@@ -13,6 +13,7 @@ from assistant.models import (
     Notice,
     NoticeRow,
     PendingEdit,
+    PendingEvent,
     PendingFile,
     Prompt,
     Repeat,
@@ -65,6 +66,14 @@ def pending(id: str, expires_at: datetime = LATER) -> PendingEdit:
     formulas = {"E5": "=D5+I5"}
     return PendingEdit(
         id, "f1", "Rośliny", "Sheet1", changes, expires_at, "waiting", formulas=formulas
+    )
+
+
+def event_request(id: str, expires_at: datetime = LATER) -> PendingEvent:
+    # None clears a field at Google, so it must come back as None.
+    body = {"summary": "Przegląd", "start": {"dateTime": "2027-01-04T14:00:00", "date": None}}
+    return PendingEvent(
+        id, "change", "this", "c1", "e1", "v1", "Review", body, tell=True, expires_at=expires_at
     )
 
 
@@ -392,6 +401,33 @@ async def test_file_request_claimed_once_and_expires(store):
     assert await store.claim_file_request("n2", "approved", NOW) is None
 
 
+async def test_event_request_claimed_once_and_expires(store):
+    await store.save_event_request(event_request("e1"))
+    claimed = await store.claim_event_request("e1", "approved", NOW)
+    assert claimed == replace(event_request("e1"), status="approved", claimed_at=NOW)
+    assert await store.claim_event_request("e1", "approved", NOW) is None
+    await store.save_event_request(event_request("e2", NOW))
+    assert await store.claim_event_request("e2", "approved", NOW) is None
+    assert await store.claim_event_request("missing", "approved", NOW) is None
+
+
+async def test_simultaneous_taps_on_an_event_have_one_winner(store):
+    await store.save_event_request(event_request("e1"))
+    claims = await claim_at_once(lambda: store.claim_event_request("e1", "approved", NOW))
+    assert len(claims) == 1
+
+
+async def test_an_event_request_can_wait_again(store):
+    await store.save_event_request(event_request("e1"))
+    first = await store.claim_event_request("e1", "approved", NOW)
+    await store.save_event_request(replace(first, status="waiting", claimed_at=None))
+    assert await store.unfinished_claims(LATER, 300) == []
+    second = await store.claim_event_request("e1", "approved", NOW + timedelta(minutes=1))
+    assert second and second.expires_at == LATER
+    assert not await store.finish_claim(first)
+    assert await store.unfinished_claims(LATER, 300) == [second]
+
+
 async def test_notice_claimed_once(store):
     rows = [NoticeRow("f1", "Sheet1", "Philodendron ", "A8", "D8", "46381")]
     await store.save_notice(Notice("n1", "s1", rows, LATER))
@@ -429,11 +465,13 @@ async def test_prompt_and_notice_are_read_without_a_claim(store):
 async def test_claims_left_unfinished_are_found(store):
     await store.save_pending(pending("p1"))
     await store.save_file_request(PendingFile("f1", "Books", ["title"], LATER))
+    await store.save_event_request(event_request("e1"))
     await store.save_notice(Notice("n1", "s1", [], LATER))
     await store.save_notice(Notice("untouched", "s1", [], LATER))
     claimed = [
         await store.claim_pending("p1", "approved", NOW),
         await store.claim_file_request("f1", "approved", NOW),
+        await store.claim_event_request("e1", "approved", NOW),
         await store.claim_notice("n1", NOW),
     ]
     assert await store.unfinished_claims(NOW + timedelta(seconds=299), 300) == []
@@ -451,8 +489,10 @@ async def test_claims_left_unfinished_are_found(store):
 async def test_cancelled_requests_have_nothing_left_to_finish(store):
     await store.save_pending(pending("p1"))
     await store.save_file_request(PendingFile("f1", "Books", ["title"], LATER))
+    await store.save_event_request(event_request("e1"))
     await store.claim_pending("p1", "cancelled", NOW)
     await store.claim_file_request("f1", "cancelled", NOW)
+    await store.claim_event_request("e1", "cancelled", NOW)
     assert await store.unfinished_claims(LATER, 300) == []
 
 

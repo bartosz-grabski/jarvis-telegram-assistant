@@ -20,6 +20,9 @@ from assistant.telegram import Telegram
 
 logger = logging.getLogger(__name__)
 
+# How a run's recorded action starts if it only sent the user something to approve.
+FOR_APPROVAL = "Sent for approval: "
+
 Weekday = Literal["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 WEEKDAYS: tuple[Weekday, ...] = get_args(Weekday)
 

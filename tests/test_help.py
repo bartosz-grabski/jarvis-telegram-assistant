@@ -27,6 +27,7 @@ DESCRIBED = {
     "create_reminder": "Reminder",
     "create_sheet_check": "Sheet check",
     "create_sheet_file": "create a new Google Sheet",
+    "delete_event": "delete an event",
     "forget": "forget",
     "list_events": "events in the shared calendars",
     "list_files": "shared Drive folder",
@@ -48,7 +49,7 @@ def test_every_tool_is_described():
 
 
 def test_every_button_is_described():
-    buttons = set(Chat(*[None] * 8)._actions) - {"choice"}  # a choice has its own words
+    buttons = set(Chat(*[None] * 9)._actions) - {"choice"}  # a choice has its own words
     assert [b for b in buttons if f"**{b.capitalize()}**" not in HELP] == []
 
 

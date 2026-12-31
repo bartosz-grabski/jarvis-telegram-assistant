@@ -14,6 +14,7 @@ from googleapiclient.errors import HttpError
 from httplib2 import HttpLib2Error
 from pydantic import TypeAdapter
 
+from assistant.calendars import Calendars, unconfirmed
 from assistant.config import Limits
 from assistant.drive import NotInFolder
 from assistant.logs import describe_error
@@ -22,6 +23,7 @@ from assistant.models import (
     Notice,
     NoticeRow,
     PendingEdit,
+    PendingEvent,
     PendingFile,
     Repeat,
     Reply,
@@ -109,6 +111,7 @@ class Schedules:
         limits: Limits = DEFAULT_LIMITS,
         *,
         zone: ZoneInfo,
+        calendars: Calendars | None = None,
     ) -> None:
         self._store = store
         self._sheets = sheets
@@ -116,6 +119,7 @@ class Schedules:
         self._clock = clock
         self._limits = limits
         self._zone = zone
+        self._calendars = calendars
 
     def _show(self, at: datetime) -> str:
         return f"{at.astimezone(self._zone):%Y-%m-%d %H:%M}"
@@ -326,6 +330,10 @@ class Schedules:
             case PendingFile():
                 what = f"Create for {claimed.name}"
                 outcome = "Please check the folder before asking again."
+            case PendingEvent():
+                what = f"{claimed.labels[0]} for {claimed.title}"
+                calendars = self._calendars
+                outcome = await calendars.outcome(claimed) if calendars else unconfirmed(claimed)
             case Notice():
                 rows = [r for r in claimed.rows if r.file_id]
                 if not rows:

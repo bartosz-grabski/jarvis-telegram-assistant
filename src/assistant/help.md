@@ -5,7 +5,7 @@
 - Suggest and, after a tap on Create, create a new Google Sheet in that folder.
 - Read photos, PDFs, text, Google Docs and Slides, and Word, Excel and PowerPoint files, sent in the chat or kept in the folder. Up to $file_mb MB and $pdf_pages PDF pages. It can't change them.
 - Answer questions about the events in the shared calendars of Google Calendar: up to $calendar_days days and $calendar_events events at once, and an event's details, such as the place and guests. Events that the owner declined and working locations are left out. If no calendar is set up, the guide in `docs/features.md` says how.
-- Create events, also repeating ones, in the first calendar, and change an event's title, time, place or description. Both are saved without asking, unless something is unclear. If Jarvis can't confirm that an event was saved, it says so, and the owner should check the calendar. Without an end, an event lasts an hour. Of a repeating event, it can change only one occurrence at a time. It can't delete events, add guests, or change events that have guests or belong to someone else, birthdays and other special events: use Google Calendar.
+- Create events, also repeating ones, in the first calendar, and change an event's title, time, place or description. Both are saved without asking, unless something is unclear or the changed event has guests. Without an end, an event lasts an hour. It can also delete an event. Of a repeating event, it can change or delete only one occurrence at a time. It can't add guests, or change or delete someone else's events, birthdays and other special events: use Google Calendar. If Jarvis can't confirm what happened to an event, it says so, and the owner should check the calendar.
 - Set, list, move and cancel reminders and sheet checks.
 - Remember lasting facts, and forget them when asked.
 - Not possible: voice notes, videos, web search, scheduled tasks that need judgement, deleting or sharing files, files outside the folder.
@@ -23,6 +23,7 @@ They expire after $approval_hours hours, and most work once.
 - **Tomorrow** on a sheet check: runs the check again tomorrow at its usual time, unless it runs again by then anyway. The sheet is read afresh, so rows done by then are left out and newly due ones are added. If nothing is due, no message comes.
 - **Approve** and **Cancel**: shown when a change would replace or add a formula, or type over a cell that a formula in another cell fills. Nothing is saved before Approve, and the cells are checked again first. Jarvis can't tell when such a formula leaves a cell looking empty, so typing there saves without asking and can stop the formula. Undo brings it back.
 - **Create** and **Change**: shown for a new sheet. Change asks what should be different.
+- **Delete** and **Keep**: shown before deleting an event. **Confirm** and **Cancel**: shown before changing one with guests. Nothing is done before the tap, or if the event changed since. Google then emails the guests.
 - **Stop**: shown when a request is slow. What was already saved stays saved.
 - Questions can have buttons to choose an answer. Typing the answer works too.
 

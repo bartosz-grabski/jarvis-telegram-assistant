@@ -35,6 +35,7 @@ NAMES = [
     "create_reminder",
     "create_sheet_check",
     "create_sheet_file",
+    "delete_event",
     "forget",
     "list_events",
     "list_files",
@@ -198,7 +199,9 @@ def test_descriptions_explain_the_results(name, words):
 
 def test_no_tool_can_delete_or_share():
     for schema in build_registry().schemas():
-        assert not any(w in schema["name"] for w in ("delete", "share", "permission"))
+        # It only asks: tests/test_event_tools.py checks that nothing is deleted before a tap.
+        if schema["name"] != "delete_event":
+            assert not any(w in schema["name"] for w in ("delete", "share", "permission"))
 
 
 def test_access_labels():

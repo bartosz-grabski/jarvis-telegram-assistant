@@ -1,6 +1,9 @@
 """Calendar events, and the rules about their days and times. Nothing here calls Google."""
 
-from dataclasses import dataclass
+import hashlib
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -49,6 +52,11 @@ class Event:
     @property
     def cancelled(self) -> bool:
         return self.status == "cancelled"
+
+    @property
+    def has_guests(self) -> bool:
+        """Anyone but the calendar itself, also if Google doesn't say who."""
+        return bool(self.guests or self.more_guests)
 
 
 @dataclass(frozen=True)
@@ -106,6 +114,37 @@ def _end(start: datetime | date, value: dict | None) -> datetime | date:
         end -= timedelta(days=1)  # Google stores the day after the last one.
     # An event without a length would otherwise end before it starts.
     return max(start, end)
+
+
+def version(event: Event, series: Event | None) -> str:
+    """Changes when the event or its series does. `series` is None if it doesn't repeat."""
+    etags = json.dumps([event.etag, series.etag if series else None])
+    return hashlib.sha256(etags.encode()).hexdigest()[:16]
+
+
+def why_read_only(event: Event) -> str:
+    """Empty if Jarvis may change it."""
+    # First, because such an event comes without its organiser and so looks like the owner's.
+    if event.busy_only:
+        return "Google shows only that the calendar is busy then, not the event itself."
+    # An event made from Gmail can name a made-up organiser.
+    if event.kind != "default":
+        return "This kind of event can only be changed in Google Calendar."
+    if not event.own:
+        organiser = event.organiser or "someone else"
+        return f"It is organised by {organiser}, so it can only be changed in Google Calendar."
+    return ""
+
+
+def without_ids(event: Event, ids: Sequence[str]) -> Event:
+    """An event in one calendar can have another one as its organiser or guest."""
+    names = {id.casefold(): f"calendar {number}" for number, id in enumerate(ids, 1)}
+
+    def name(address: str) -> str:
+        return names.get(address.casefold(), address)
+
+    guests = tuple(name(guest) for guest in event.guests)
+    return replace(event, organiser=name(event.organiser), guests=guests)
 
 
 def midnight(day: date, zone: ZoneInfo) -> datetime:

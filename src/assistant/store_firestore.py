@@ -25,6 +25,7 @@ from assistant.models import (
     EditRecord,
     Notice,
     PendingEdit,
+    PendingEvent,
     PendingFile,
     Prompt,
     Reply,
@@ -292,6 +293,16 @@ class FirestoreStore:
     async def claim_file_request(self, id: str, to: Decision, now: datetime) -> PendingFile | None:
         return await self._claim(
             PendingFile, id, "status", "waiting", to, now, finished=to == "cancelled"
+        )
+
+    async def save_event_request(self, request: PendingEvent) -> None:
+        await self._save("pending_events", request)
+
+    async def claim_event_request(
+        self, id: str, to: Decision, now: datetime
+    ) -> PendingEvent | None:
+        return await self._claim(
+            PendingEvent, id, "status", "waiting", to, now, finished=to == "cancelled"
         )
 
     async def save_prompt(self, prompt: Prompt) -> None:

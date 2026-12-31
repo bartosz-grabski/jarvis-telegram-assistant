@@ -4,13 +4,13 @@ Claude knows a calendar by its place in the settings, because its ID is often an
 """
 
 import asyncio
-import hashlib
 import logging
 from collections.abc import Awaitable, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import MAXYEAR, MINYEAR, date, datetime
 from typing import Annotated, Any, Literal
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from pydantic import AfterValidator, Field, StringConstraints
@@ -24,9 +24,15 @@ from assistant.events import (
     show_when,
     to_google_times,
     to_rule,
+    version,
+    why_read_only,
     with_end,
+    without_ids,
 )
+from assistant.models import PendingEvent
+from assistant.telegram import Button
 from assistant.toolkit import (
+    FOR_APPROVAL,
     WEEKDAYS,
     Input,
     Tool,
@@ -44,22 +50,20 @@ READ_AGAIN = (
     "only retry if their request still clearly applies."
 )
 WHICH = (
-    "This event repeats, and they must say how much of it to change. Nothing was saved. Unless "
-    "they already said it, use ask_choice with: only this event, this and following events, all "
-    "events. Then give scope."
+    "This event repeats, and they must say how much of it to change or delete. Nothing was "
+    "saved. Unless they already said it, use ask_choice with: only this event, this and following "
+    "events, all events. Then give scope."
 )
 NOT_YET = (
-    "You can't change more than one event of a series yet, only this one. Nothing was saved. "
-    "Suggest Google Calendar for the rest."
+    "You can't change or delete more than one event of a series yet, only this one. Nothing was "
+    "saved. Suggest Google Calendar for the rest."
 )
 WHOLE_SERIES = (
     "This id is the whole series, not one event of it. Nothing was saved. Find the event's own id "
     "with list_events."
 )
-HAS_GUESTS = (
-    "This event has guests, and you can't change such events yet. Nothing was saved. Suggest "
-    "Google Calendar."
-)
+ONLY_THIS_ONE = "Only this one. The other events of the series stay as they are."
+LABELS = {"summary": "Title", "location": "Place", "description": "Description"}
 RECORD_SECONDS = 5  # A slow store must not hold up a run that is being stopped.
 
 logger = logging.getLogger(__name__)
@@ -130,11 +134,14 @@ class CreateEvent(Input):
     repeat: EventRepeatInput | None = None
 
 
-class ChangeEvent(ReadEvent):
+class DeleteEvent(ReadEvent):
     version: str = Field(description="The version from read_event.")
     scope: Literal["this", "following", "all"] | None = Field(
         None, description="Only for a repeating event, and required there."
     )
+
+
+class ChangeEvent(DeleteEvent):
     title: Title | None = None
     start: EventTime | None = Field(None, description="Alone, it keeps the event's length.")
     end: EventTime | None = None
@@ -157,7 +164,7 @@ async def _list_events(args: ListEvents, ctx: ToolContext) -> ToolOutcome:
 async def _read_event(args: ReadEvent, ctx: ToolContext) -> ToolOutcome:
     calendars = _calendars(ctx)
     event, series = await _find(calendars, args)
-    shown = _without_ids(event, calendars.ids)
+    shown = without_ids(event, calendars.ids)
     why_not = why_read_only(shown)
     details = {
         "description": shown.description,
@@ -178,11 +185,21 @@ async def _read_event(args: ReadEvent, ctx: ToolContext) -> ToolOutcome:
 async def _find(calendars: Calendars, args: ReadEvent) -> tuple[Event, Event | None]:
     """The event, and its series if it is one occurrence."""
     calendar_id = _calendar_id(calendars, args.calendar)
-    event = await calendars.find(calendar_id, args.id)
+    event, series = await calendars.find_with_series(calendar_id, args.id)
     if event is None:
         raise ToolError(GONE)
-    series = await calendars.find(calendar_id, event.series_id) if event.series_id else None
     return event, series
+
+
+async def _find_to_write(calendars: Calendars, args: DeleteEvent) -> Event:
+    """Only if it may be changed, is still as Claude read it, and `scope` fits it."""
+    event, series = await _find(calendars, args)
+    if why_not := why_read_only(without_ids(event, calendars.ids)):
+        raise ToolError(f"{why_not} Nothing was saved.")
+    if version(event, series) != args.version:
+        raise ToolError(READ_AGAIN)
+    _check_scope(event, args.scope)
+    return event
 
 
 async def _create_event(args: CreateEvent, ctx: ToolContext) -> ToolOutcome:
@@ -208,14 +225,8 @@ async def _change_event(args: ChangeEvent, ctx: ToolContext) -> ToolOutcome:
     body: dict[str, Any] = {name: text for name, text in fields.items() if text is not None}
     if not (body or args.start or args.end):
         raise ToolError("Nothing to change was given.")
-    event, series = await _find(calendars, args)
-    if why_not := why_read_only(_without_ids(event, calendars.ids)):
-        raise ToolError(f"{why_not} Nothing was saved.")
-    if version(event, series) != args.version:
-        raise ToolError(READ_AGAIN)
-    if event.guests or event.more_guests:
-        raise ToolError(HAS_GUESTS)
-    _check_scope(event, args.scope)
+    event = await _find_to_write(calendars, args)
+    after = event
     if args.start or args.end:
         try:
             times = new_times(event, _parse(args.start, zone), _parse(args.end, zone))
@@ -223,7 +234,73 @@ async def _change_event(args: ChangeEvent, ctx: ToolContext) -> ToolOutcome:
             raise ToolError(str(error)) from None
         changed = to_google_times(*times, event.zone or zone.key)
         body |= changed if args.start else {"end": changed["end"]}
+        after = replace(event, start=times[0], end=times[1])
+    if event.has_guests:
+        shown = {"summary": event.title, "location": event.place, "description": event.description}
+        lines = [f"{event.title}, {show_when(event, zone)}"]
+        lines += [f'{LABELS[n]}: "{shown[n]}" -> "{body[n]}"' for n in LABELS if n in body]
+        if after is not event:
+            lines.append(f"Time: {show_when(event, zone)} -> {show_when(after, zone)}")
+        name = await calendars.name(event.calendar_id)
+        text = "\n".join([f"Change this event in {name}?", *lines])
+        await _ask(ctx, args, event, "change", text, body)
+        return ToolOutcome(
+            "Not saved yet. The user now has the old and new values, and who will be emailed, with "
+            "Confirm and Cancel buttons."
+        )
     return await _save(ctx, "Changed", event.title, calendars.patch(event, body))
+
+
+async def _delete_event(args: DeleteEvent, ctx: ToolContext) -> ToolOutcome:
+    calendars = _calendars(ctx)
+    event = await _find_to_write(calendars, args)
+    name = await calendars.name(event.calendar_id)
+    when = show_when(event, ctx.owner.time_zone)
+    text = f"Delete this event from {name}?\n{event.title}, {when}"
+    await _ask(ctx, args, event, "delete", text, {})
+    return ToolOutcome("Not deleted yet. The user now has the event with Delete and Keep buttons.")
+
+
+async def _ask(
+    ctx: ToolContext,
+    args: DeleteEvent,
+    event: Event,
+    action: Literal["change", "delete"],
+    text: str,
+    body: dict[str, Any],
+) -> None:
+    """Send the question. The app does the rest after a tap, without Claude."""
+    request = PendingEvent(
+        id=uuid4().hex,
+        action=action,
+        scope=args.scope or "this",
+        calendar_id=event.calendar_id,
+        event_id=event.id,
+        version=args.version,
+        title=event.title,
+        body=body,
+        tell=event.has_guests,
+        expires_at=ctx.buttons_expire(),
+    )
+    await ctx.store.save_event_request(request)
+    lines = [text]
+    if event.series_id:
+        lines.append(ONLY_THIS_ONE)
+    if event.has_guests:
+        lines.append(_who_is_emailed(without_ids(event, _calendars(ctx).ids)))
+    yes, no = request.labels
+    buttons = [Button(yes, f"{yes.lower()}:{request.id}"), Button(no, f"keep:{request.id}")]
+    await ctx.telegram.send("\n".join(lines), [buttons])
+    what = "deleting" if action == "delete" else "a change to"
+    await _record(ctx, f"{FOR_APPROVAL}{what} the event {event.title}.")
+
+
+def _who_is_emailed(event: Event) -> str:
+    guests = [guest for guest in event.guests if guest]
+    if not guests:
+        return "Google will email the guests, but doesn't show who they are."
+    more = ", and more" if event.more_guests or len(guests) < len(event.guests) else ""
+    return f"Google will email the guests: {', '.join(guests)}{more}"
 
 
 def _check_scope(event: Event, scope: str | None) -> None:
@@ -287,26 +364,6 @@ async def _save(
     )
 
 
-def version(event: Event, series: Event | None) -> str:
-    """Changes when the event or its series does. `series` is None if it doesn't repeat."""
-    etags = _json([event.etag, series.etag if series else None])
-    return hashlib.sha256(etags.encode()).hexdigest()[:16]
-
-
-def why_read_only(event: Event) -> str:
-    """Empty if Jarvis may change it."""
-    # First, because such an event comes without its organiser and so looks like the owner's.
-    if event.busy_only:
-        return "Google shows only that the calendar is busy then, not the event itself."
-    # An event made from Gmail can name a made-up organiser.
-    if event.kind != "default":
-        return "This kind of event can only be changed in Google Calendar."
-    if not event.own:
-        organiser = event.organiser or "someone else"
-        return f"It is organised by {organiser}, so it can only be changed in Google Calendar."
-    return ""
-
-
 def _calendars(ctx: ToolContext) -> Calendars:
     if ctx.calendars is None or not ctx.calendars.ids:
         raise CalendarClosed(NOT_SET_UP)
@@ -338,17 +395,6 @@ def _describe(event: Event, ids: Sequence[str], zone: ZoneInfo) -> dict[str, Any
 
 def _filled(fields: dict[str, Any]) -> dict[str, Any]:
     return {name: value for name, value in fields.items() if value}
-
-
-def _without_ids(event: Event, ids: Sequence[str]) -> Event:
-    """An event in one calendar can have another one as its organiser or guest."""
-    names = {id.casefold(): f"calendar {number}" for number, id in enumerate(ids, 1)}
-
-    def name(address: str) -> str:
-        return names.get(address.casefold(), address)
-
-    guests = tuple(name(guest) for guest in event.guests)
-    return replace(event, organiser=name(event.organiser), guests=guests)
 
 
 TOOLS: list[Tool] = [
@@ -385,11 +431,21 @@ TOOLS: list[Tool] = [
         "change_event",
         "Change one event's title, time, place or description. Read it with read_event first. "
         "Fields left out stay as they are. It is saved at once, so ask first if the event, day or "
-        "time is unclear. Only a result that starts with Saved means that it was saved. You can't "
-        "change guests, how often an event repeats, or which calendar it is in, and undo doesn't "
-        "cover events.",
+        "time is unclear. If the event has guests, the user gets Confirm and Cancel buttons "
+        "instead, because Google emails the guests. Only a result that starts with Saved means "
+        "that it was saved. You can't change guests, how often an event repeats, or which "
+        "calendar it is in, and undo doesn't cover events.",
         ChangeEvent,
         "write",
         _change_event,
+    ),
+    Tool(
+        "delete_event",
+        "Propose to delete an event. Read it with read_event first. The user gets Delete and Keep "
+        "buttons, with who will be emailed if it has guests, and it is deleted only if they tap "
+        "Delete. So don't ask first, unless it is unclear which event they mean.",
+        DeleteEvent,
+        "write",
+        _delete_event,
     ),
 ]

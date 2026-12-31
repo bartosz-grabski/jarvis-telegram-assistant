@@ -16,6 +16,7 @@ from assistant.models import (
     EditRecord,
     Notice,
     PendingEdit,
+    PendingEvent,
     PendingFile,
     Prompt,
     Reply,
@@ -32,11 +33,12 @@ MAX_REQUEST = 100  # characters
 
 type Doc = dict[str, Any]
 type Decision = Literal["approved", "cancelled"]
-type Claimed = PendingEdit | PendingFile | Notice
+type Claimed = PendingEdit | PendingFile | PendingEvent | Notice
 
 CLAIMED_IN: dict[type, str] = {
     PendingEdit: "pending_edits",
     PendingFile: "pending_files",
+    PendingEvent: "pending_events",
     Notice: "notices",
 }
 
@@ -113,6 +115,13 @@ class Store(Protocol):
     async def save_file_request(self, request: PendingFile) -> None: ...
 
     async def claim_file_request(self, id: str, to: Decision, now: datetime) -> PendingFile | None:
+        """None unless waiting and unexpired."""
+
+    async def save_event_request(self, request: PendingEvent) -> None: ...
+
+    async def claim_event_request(
+        self, id: str, to: Decision, now: datetime
+    ) -> PendingEvent | None:
         """None unless waiting and unexpired."""
 
     async def save_prompt(self, prompt: Prompt) -> None: ...
@@ -459,6 +468,16 @@ class MemoryStore:
     async def claim_file_request(self, id: str, to: Decision, now: datetime) -> PendingFile | None:
         return self._claim(
             PendingFile, id, "status", "waiting", to, now, finished=to == "cancelled"
+        )
+
+    async def save_event_request(self, request: PendingEvent) -> None:
+        self._save("pending_events", request)
+
+    async def claim_event_request(
+        self, id: str, to: Decision, now: datetime
+    ) -> PendingEvent | None:
+        return self._claim(
+            PendingEvent, id, "status", "waiting", to, now, finished=to == "cancelled"
         )
 
     async def save_prompt(self, prompt: Prompt) -> None:

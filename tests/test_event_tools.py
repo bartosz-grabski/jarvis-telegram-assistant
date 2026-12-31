@@ -4,22 +4,22 @@ import asyncio
 import json
 import logging
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
 from assistant.calendars import Calendars
 from assistant.config import Limits
-from assistant.event_tools import version, why_read_only
-from assistant.events import Event, from_google
+from assistant.events import Event, from_google, version, why_read_only
 from assistant.store import MemoryStore
-from assistant.tools import ToolContext, ToolOutcome, build_registry
-from tests.fakes import ADA, WARSAW, FakeCalendar, http_error
+from assistant.tools import ONLY_SENT, ToolContext, ToolOutcome, build_registry
+from tests.fakes import ADA, WARSAW, FakeCalendar, FakeTelegram, http_error
 
 HOME, WORK = "home-id@example.com", "work-id@example.com"
 BOT = "assistant@PROJECT_ID.iam.gserviceaccount.com"
 DAY, NEXT = "2027-01-04", "2027-01-05"
+NOW = datetime(2027, 1, 4, 9, 0, tzinfo=UTC)
 OTHERS = {"organizer": {"email": "bob@example.com", "displayName": "Bob"}}
 
 
@@ -46,7 +46,12 @@ def actions(store):
 
 
 @pytest.fixture
-def make(google, store):
+def telegram() -> FakeTelegram:
+    return FakeTelegram()
+
+
+@pytest.fixture
+def make(google, store, telegram):
     """Calls a tool as Claude does. `limits` are the ones that differ from the defaults."""
 
     def build(*ids: str, **limits: int):
@@ -54,7 +59,9 @@ def make(google, store):
             pass
 
         calendars = Calendars(google, ids, BOT, 15, WARSAW, Limits(**limits), no_wait)
-        ctx = ToolContext("r1", None, None, store, *[None] * 3, owner=ADA, calendars=calendars)
+        ctx = ToolContext(
+            "r1", None, None, store, telegram, None, lambda: NOW, owner=ADA, calendars=calendars
+        )
         registry = build_registry()
 
         async def call(name: str, /, **raw_input: Any) -> ToolOutcome:
@@ -583,20 +590,170 @@ async def test_an_event_that_is_read_only_is_never_written(change, google, sent,
     assert sent == []
 
 
-@pytest.mark.parametrize(
-    "fields", [{"attendees": [{"email": "bob@example.com"}]}, {"attendeesOmitted": True}]
-)
-async def test_an_event_with_guests_is_never_written(change, google, sent, fields):
-    add(google, "e", **fields)
-    content = await error(change(title="New"))
-    assert "guests" in content and "Google Calendar" in content
-    assert sent == []
-
-
-async def test_an_event_whose_only_guest_is_the_owner_is_changed(change, google):
+async def test_an_event_whose_only_guest_is_the_owner_is_changed(change, google, telegram):
     add(google, "e", attendees=[{"email": HOME, "self": True}])
     await saved(change(title="New"))
-    assert google.writes == [("patch", "none")]
+    assert google.writes == [("patch", "none")] and telegram.sent == []
+
+
+# Asking first
+
+GUESTS = {"attendees": [{"email": "bob@example.com"}, {"email": HOME, "self": True}]}
+
+
+@pytest.fixture
+def asked(telegram, store):
+    """The text and labels of the only message, and the request that its first button carries."""
+
+    async def asked():
+        [(text, buttons)] = telegram.sent
+        [(yes, tapped), (no, kept)] = buttons
+        id = tapped.partition(":")[2]
+        assert (tapped, kept) == (f"{yes.lower()}:{id}", f"keep:{id}")
+        # Just before they expire.
+        now = NOW + timedelta(hours=24, seconds=-1)
+        return text, (yes, no), await store.claim_event_request(id, "approved", now)
+
+    return asked
+
+
+async def test_a_change_to_an_event_with_guests_is_only_proposed(
+    change, call, google, asked, actions
+):
+    google.names[HOME] = "Home"
+    add(google, "e", summary="Review", location="Cafe", **GUESTS)
+    before = (await details(call, "e"))["version"]
+    outcome = await change(title="Retro", start=f"{DAY}T16:00", place="")
+    assert not outcome.is_error and outcome.content.startswith("Not saved yet")
+    assert not outcome.ends_turn
+    text, labels, request = await asked()
+    assert text.splitlines() == [
+        "Change this event in Home?",
+        f"Review, {DAY} 14:00-15:00",
+        'Title: "Review" -> "Retro"',
+        'Place: "Cafe" -> ""',
+        f"Time: {DAY} 14:00-15:00 -> {DAY} 16:00-17:00",
+        "Google will email the guests: bob@example.com",
+    ]
+    assert labels == ("Confirm", "Cancel")
+    assert (request.action, request.scope, request.tell) == ("change", "this", True)
+    assert (request.calendar_id, request.event_id, request.version) == (HOME, "e", before)
+    assert request.body.keys() == {"summary", "location", "start", "end"}
+    assert request.expires_at == NOW + timedelta(hours=24)
+    assert google.writes == []
+    [action] = await actions()
+    assert action.startswith(ONLY_SENT) and "Review" in action
+
+
+@pytest.mark.parametrize("tool", ["change", "delete"])
+async def test_guests_that_google_leaves_out_are_mentioned(change, delete, google, asked, tool):
+    add(google, "e", attendeesOmitted=True, **GUESTS)
+    await (change(title="New") if tool == "change" else delete())
+    text, _, request = await asked()
+    assert text.endswith("Google will email the guests: bob@example.com, and more")
+    assert request.tell and google.writes == []
+
+
+async def test_guests_without_any_address_still_need_a_tap(change, google, asked):
+    add(google, "e", attendeesOmitted=True)
+    await change(title="New")
+    text, _, request = await asked()
+    assert "Google will email the guests" in text and "doesn't show" in text
+    assert request.tell and google.writes == []
+
+
+async def test_another_calendar_of_the_owner_is_named_as_a_guest(delete, google, asked):
+    add(google, "e", attendees=[{"email": WORK.upper()}])
+    await delete()
+    text, _, _ = await asked()
+    assert "calendar 2" in text and WORK.casefold() not in text.casefold()
+
+
+# Deleting
+
+
+@pytest.fixture
+def delete(call):
+    """Reads the event, then asks to delete it."""
+
+    async def delete(id: str = "e", **fields: Any) -> ToolOutcome:
+        version = (await details(call, id))["version"]
+        return await call("delete_event", **{"calendar": 1, "id": id, "version": version} | fields)
+
+    return delete
+
+
+async def test_a_deletion_is_only_proposed(delete, call, google, asked, actions):
+    add(google, "e", summary="Dentist")
+    google.names[HOME] = "Home"
+    before = (await details(call, "e"))["version"]
+    outcome = await delete()
+    assert not outcome.is_error and outcome.content.startswith("Not deleted yet")
+    text, labels, request = await asked()
+    assert text.splitlines() == [
+        "Delete this event from Home?",
+        f"Dentist, {DAY} 14:00-15:00",
+    ]
+    assert labels == ("Delete", "Keep")
+    assert (request.action, request.version, request.title) == ("delete", before, "Dentist")
+    assert (request.body, request.tell) == ({}, False)
+    assert google.writes == [] and "e" in google.events_by_id
+    [action] = await actions()
+    assert action.startswith(ONLY_SENT) and "Dentist" in action
+
+
+async def test_a_calendar_named_after_its_address_is_shown_by_number(delete, google, asked):
+    add(google, "e")
+    await delete()
+    text, _, _ = await asked()
+    assert text.startswith("Delete this event from calendar 1?") and HOME not in text
+
+
+async def test_an_event_whose_only_guest_is_the_owner_is_deleted_without_emails(
+    delete, google, asked
+):
+    add(google, "e", attendees=[{"email": HOME, "self": True}])
+    await delete()
+    text, _, request = await asked()
+    assert "email" not in text and not request.tell
+
+
+async def test_one_occurrence_can_be_deleted_and_says_so(delete, google, asked):
+    add_series(google)
+    await delete("s_20270105T130000Z", scope="this")
+    text, _, request = await asked()
+    assert "Only this one" in text
+    assert (request.scope, request.event_id) == ("this", "s_20270105T130000Z")
+
+
+@pytest.mark.parametrize(
+    ("id", "scope", "why"),
+    [
+        ("s_20270105T130000Z", None, "ask_choice"),
+        ("s_20270105T130000Z", "following", "yet"),
+        ("s_20270105T130000Z", "all", "yet"),
+        ("s", "this", "whole series"),
+        ("e", "all", "doesn't repeat"),
+    ],
+)
+async def test_a_deletion_needs_a_scope_that_works(delete, google, telegram, id, scope, why):
+    add_series(google)
+    add(google, "e")
+    assert why in await error(delete(id, **({"scope": scope} if scope else {})))
+    assert telegram.sent == [] and google.writes == []
+
+
+@pytest.mark.parametrize("fields", [OTHERS, {"eventType": "birthday"}])
+async def test_a_read_only_event_is_not_offered_for_deletion(delete, google, telegram, fields):
+    add(google, "e", **fields)
+    assert "Google Calendar" in await error(delete())
+    assert telegram.sent == [] and google.writes == []
+
+
+async def test_a_deletion_with_a_stale_version_must_be_read_again(delete, google, telegram):
+    add(google, "e")
+    assert "read_event" in await error(delete(version="0" * 16))
+    assert telegram.sent == []
 
 
 # Repeating events

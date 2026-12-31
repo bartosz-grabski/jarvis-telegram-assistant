@@ -26,6 +26,7 @@ from assistant.schedules import next_time
 from assistant.sheets import EditResult, SheetError
 from assistant.telegram import Button
 from assistant.toolkit import (
+    FOR_APPROVAL,
     WEEKDAYS,
     Access,
     Input,
@@ -41,7 +42,7 @@ from assistant.toolkit import (
 logger = logging.getLogger(__name__)
 
 # How a run's recorded actions start if they only sent the user a message.
-ASKED, FOR_APPROVAL, PROPOSED = "Asked: ", "Sent for approval: ", "Proposed a new sheet: "
+ASKED, PROPOSED = "Asked: ", "Proposed a new sheet: "
 ONLY_SENT = (ASKED, FOR_APPROVAL, PROPOSED)
 
 

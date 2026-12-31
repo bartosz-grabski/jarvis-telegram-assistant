@@ -16,8 +16,10 @@ from google.auth.credentials import AnonymousCredentials
 from scripts.check_phrases import try_all, try_phrase
 
 from assistant.app import create_app
+from assistant.calendars import Calendars
 from assistant.config import Limits, Settings
 from assistant.drive import Folder
+from assistant.events import from_google, version
 from assistant.logs import JsonFormatter, describe_error
 from assistant.prompt import system_prompt
 from assistant.queue import Queue
@@ -27,7 +29,15 @@ from assistant.schedules import Schedules
 from assistant.sheets import Sheets
 from assistant.store import MemoryStore
 from assistant.tools import ToolContext, build_registry
-from tests.fakes import ADA, PLANTS, FakeDrive, FakeTelegram, make_pdf, plant_sheets
+from tests.fakes import (
+    ADA,
+    PLANTS,
+    FakeCalendar,
+    FakeDrive,
+    FakeTelegram,
+    make_pdf,
+    plant_sheets,
+)
 from tests.test_agent import REQUEST, FakeClient, call, reply, text
 
 ENV = {
@@ -86,12 +96,14 @@ class Bot:
         folder = Folder(drive, "root", 15)
         sheets = Sheets(self.fake, folder, self.store, limits, self.clock)
 
+        self.google = FakeCalendar()
+        calendars = Calendars(self.google, ["c1"], "bot@example.com", 15, zone, limits)
         reader = Reader(drive, folder, self.telegram, self.claude, limits)
 
         def context(run_id: str) -> ToolContext:
             return ToolContext(
                 run_id, sheets, folder, self.store, self.telegram, None, self.clock, limits,
-                reader=reader, owner=settings.owner,
+                reader=reader, owner=settings.owner, calendars=calendars,
             )  # fmt: skip
 
         agent = ClaudeAgent(
@@ -107,6 +119,7 @@ class Bot:
             lambda token, audience: {"email": settings.invoker_email, "email_verified": True},
             schedules=Schedules(self.store, sheets, self.telegram, self.clock, limits, zone=zone),
             creator=None,
+            calendars=calendars,
             clock=self.clock,
         )
         self.http = httpx.AsyncClient(
@@ -420,6 +433,28 @@ def test_summary_leaves_out_what_a_library_adds_below_the_first_line():
 
 def test_error_that_was_never_raised_has_no_place():
     assert describe_error(TimeoutError("private")) == "TimeoutError"
+
+
+def about_event(call_id: str, name: str, **fields) -> dict:
+    return call(call_id, name) | {"input": {"calendar": 1, "id": "e"} | fields}
+
+
+async def test_a_deletion_waits_for_a_tap():
+    bot = Bot(
+        reply(call("1", "list_events", first_day="2027-01-04", last_day="2027-01-04")),
+        reply(about_event("2", "read_event")),
+    )
+    item = bot.google.add("c1", "e", "2027-01-04", "2027-01-05", summary="Review")
+    seen = version(from_google("c1", item), None)
+    bot.claude.replies += [
+        reply(about_event("3", "delete_event", version=seen)),
+        reply(text("Tap Delete to remove it.")),
+    ]
+    await bot.say("delete the review on Monday")
+    assert bot.google.writes == [] and len(bot.telegram.texts) == 2
+    await bot.tap("Delete")
+    assert bot.google.writes == [("delete", "none")]
+    assert bot.telegram.texts[-1] == "Deleted Review, 2027-01-04, all day."
 
 
 async def test_pdf_sent_in_the_chat():

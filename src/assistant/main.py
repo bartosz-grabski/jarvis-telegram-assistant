@@ -92,8 +92,11 @@ def build(env: Mapping[str, str]) -> FastAPI:
         store,
         sheets,
         verify_token,
-        schedules=Schedules(store, sheets, telegram, clock, limits, zone=owner.time_zone),
+        schedules=Schedules(
+            store, sheets, telegram, clock, limits, zone=owner.time_zone, calendars=calendars
+        ),
         creator=creator,
+        calendars=calendars,
         clock=clock,
     )
 

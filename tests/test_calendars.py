@@ -1,14 +1,17 @@
+import logging
 import threading
-from datetime import date, datetime, timedelta
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
 from googleapiclient.errors import HttpError
 
-from assistant.calendars import CalendarClosed, CalendarError, Calendars
+from assistant.calendars import CalendarClosed, CalendarError, Calendars, TryAgain
 from assistant.config import Limits
-from assistant.events import Event, from_google
+from assistant.events import Event, from_google, version
+from assistant.models import PendingEvent
 from tests.fakes import WARSAW, FakeCalendar, http_error
 
 HOME, WORK = "home@example.com", "work@example.com"
@@ -660,6 +663,260 @@ async def test_one_occurrence_can_be_changed_and_deleted(calendars, google):
     assert await calendars.delete(await calendars.find(HOME, deleted)) == "saved"
     listed, _ = await calendars.between(DAY, date(2027, 1, 7))
     assert [e.title for e in listed] == ["s", "New", "s"]
+
+
+# The name of a calendar
+
+
+async def test_a_calendar_has_its_name(calendars, google):
+    google.names[WORK] = " Work "
+    assert await calendars.name(WORK) == "Work"
+    assert google.calls == [("list", WORK)]
+
+
+@pytest.mark.parametrize("name", [WORK, WORK.upper(), "Ada <ada@example.com>", "", " "])
+async def test_a_name_that_is_an_address_is_not_shown(calendars, google, name):
+    """Google names a person's own calendar after their address, which is its ID."""
+    google.names[WORK] = name
+    assert await calendars.name(WORK) == "calendar 2"
+
+
+@pytest.mark.parametrize("error", [TimeoutError(WORK), http_error(400, WORK), http_error(404)])
+async def test_a_name_that_cannot_be_read_is_a_number(calendars, google, caplog, error):
+    google.errors = [error] * 2
+    with caplog.at_level(logging.DEBUG):
+        assert await calendars.name(WORK) == "calendar 2"
+    assert WORK not in caplog.text
+
+
+async def test_an_unlisted_calendar_has_no_name(calendars, google):
+    with pytest.raises(CalendarClosed):
+        await calendars.name("other@example.com")
+    assert google.calls == []
+
+
+# After a tap on Confirm or Delete
+
+GUEST = {"attendees": [{"email": "bob@example.com"}]}
+NEW = {"summary": "Doctor"}
+
+
+@pytest.fixture
+def ask(calendars, google):
+    """A request about an event as it is now. `add` it first."""
+
+    async def ask(action: str, id: str = "e", **fields: Any) -> PendingEvent:
+        event, series = await calendars.find_with_series(HOME, id)
+        google.calls.clear()
+        body = NEW if action == "change" else {}
+        later = datetime(2027, 1, 4, tzinfo=UTC)
+        request = PendingEvent(
+            "b1", action, "this", HOME, id, version(event, series), "Dentist", body,
+            event.has_guests, later,
+        )  # fmt: skip
+        return replace(request, **fields)
+
+    return ask
+
+
+def dentist(google: FakeCalendar, **fields: Any) -> None:
+    add(google, "e", "14:00", "15:00", summary="Dentist", **fields)
+
+
+async def test_a_change_is_carried_out_and_the_guests_emailed(calendars, google, ask):
+    dentist(google, **GUEST)
+    text = await calendars.carry_out(await ask("change"))
+    assert text == "Changed Doctor, 2027-01-04 14:00-15:00. I asked Google to email the guests."
+    assert google.writes == [("patch", "all")]
+    assert google.events_by_id["e"]["summary"] == "Doctor"
+
+
+@pytest.mark.parametrize(("fields", "told"), [({}, "none"), (GUEST, "all")])
+async def test_a_deletion_emails_only_guests(calendars, google, ask, fields, told):
+    dentist(google, **fields)
+    text = await calendars.carry_out(await ask("delete"))
+    assert text.startswith("Deleted Dentist, 2027-01-04 14:00-15:00.")
+    assert ("email" in text) == bool(fields)
+    assert google.writes == [("delete", told)] and google.events_by_id == {}
+
+
+@pytest.mark.parametrize("action", ["change", "delete"])
+@pytest.mark.parametrize(
+    "since", [{"summary": "Other"}, {"attendees": [{"email": "ada@example.com"}]}]
+)
+async def test_nothing_is_done_to_an_event_changed_since(calendars, google, ask, action, since):
+    dentist(google, **GUEST)
+    request = await ask(action)
+    google.events_by_id["e"] |= since | {"etag": "newer"}
+    text = await calendars.carry_out(request)
+    assert "changed since" in text and "Nothing was" in text and "email" not in text
+    assert google.writes == []
+
+
+@pytest.mark.parametrize("action", ["change", "delete"])
+async def test_nothing_is_done_to_an_event_changed_while_it_is_saved(
+    calendars, google, ask, action
+):
+    """The fresh etag is sent, so Google refuses it."""
+    dentist(google, **GUEST)
+    request = await ask(action)
+    name = "patch" if action == "change" else "delete"
+    google.before[name] = [lambda: google.events_by_id["e"].update(etag="newer")]
+    text = await calendars.carry_out(request)
+    assert "changed since" in text and "Nothing was" in text and google.writes == []
+
+
+async def test_nothing_is_done_to_an_occurrence_whose_series_changed(calendars, google, ask):
+    add_series(google)
+    request = await ask("delete", "s_20270105T080000Z")
+    google.events_by_id["s"]["etag"] = "newer"
+    assert "changed since" in await calendars.carry_out(request)
+    assert google.writes == []
+
+
+async def test_one_occurrence_is_deleted_alone(calendars, google, ask):
+    add_series(google)
+    await calendars.carry_out(await ask("delete", "s_20270105T080000Z"))
+    assert len(await ids(calendars, DAY, date(2027, 1, 7))) == 3
+
+
+async def test_an_event_that_became_read_only_is_left_alone(calendars, google, ask):
+    """It is checked again, and not only its version."""
+    dentist(google)
+    request = await ask("delete")
+    google.events_by_id["e"]["organizer"] = {"email": WORK}
+    text = await calendars.carry_out(request)
+    assert "calendar 2" in text and "Nothing was deleted" in text and WORK not in text
+    assert google.writes == []
+
+
+async def test_an_event_already_gone_is_not_said_to_be_deleted_now(calendars, google, ask):
+    dentist(google, **GUEST)
+    delete, change = await ask("delete"), await ask("change")
+    google.events_by_id.clear()
+    text = await calendars.carry_out(delete)
+    assert "already gone" in text and "email" not in text
+    text = await calendars.carry_out(change)
+    assert "Nothing was changed" in text and "email" not in text
+    assert google.writes == []
+
+
+@pytest.mark.parametrize("action", ["change", "delete"])
+@pytest.mark.parametrize("error", [TimeoutError(HOME), http_error(400, HOME)])
+async def test_a_failure_to_read_the_event_can_be_tried_again(
+    calendars, google, ask, action, error, caplog
+):
+    dentist(google)
+    request = await ask(action)
+    google.before["get"] = [error]
+    with caplog.at_level(logging.DEBUG), pytest.raises(TryAgain) as caught:
+        await calendars.carry_out(request)
+    assert "Nothing was" in str(caught.value)
+    assert type(error).__name__ in caplog.text
+    assert HOME not in str(caught.value) + caplog.text and "Dentist" not in caplog.text
+    assert google.writes == []
+
+
+@pytest.mark.parametrize("action", ["change", "delete"])
+@pytest.mark.parametrize(
+    ("status", "reason"), [(429, ""), (403, "rateLimitExceeded"), (403, "quotaExceeded")]
+)
+async def test_too_many_requests_can_be_tried_again(calendars, google, ask, action, status, reason):
+    dentist(google, **GUEST)
+    request = await ask(action)
+    name = "patch" if action == "change" else "delete"
+    google.before[name] = [http_error(status, reason) for _ in range(3)]
+    with pytest.raises(TryAgain, match="Nothing was"):
+        await calendars.carry_out(request)
+    assert google.writes == []
+
+
+@pytest.mark.parametrize("name", ["get", "delete"])
+async def test_a_closed_calendar_says_how_to_share_it(calendars, google, ask, name):
+    dentist(google)
+    request = await ask("delete")
+    google.before[name] = [http_error(403)]
+    text = await calendars.carry_out(request)
+    assert BOT in text and "Nothing was deleted" in text and HOME not in text
+
+
+async def test_a_calendar_taken_out_of_the_settings_is_not_touched(make, google, ask):
+    dentist(google)
+    request = await ask("delete")
+    text = await make(WORK).carry_out(request)
+    assert "settings" in text and "Nothing was deleted" in text and google.calls == []
+
+
+async def test_another_refusal_says_that_nothing_was_done(calendars, google, ask, caplog):
+    dentist(google)
+    request = await ask("change")
+    google.before["patch"] = [http_error(400, HOME)]
+    text = await calendars.carry_out(request)
+    assert "refused" in text and "Nothing was changed" in text
+    assert HOME not in text + caplog.text
+
+
+@pytest.mark.parametrize("action", ["change", "delete"])
+@pytest.mark.parametrize("fields", [{}, GUEST])
+async def test_an_unknown_result_is_said_to_be_unknown(calendars, google, ask, action, fields):
+    dentist(google, **fields)
+    request = await ask(action)
+    name = "patch" if action == "change" else "delete"
+    google.before[name] = [http_error(503) for _ in range(3)]
+    text = await calendars.carry_out(request)
+    assert "couldn't confirm" in text and "check the calendar" in text
+    assert "Nothing was" not in text
+    assert ("may have been emailed" in text) == bool(fields)
+
+
+# After a tap that was cut off
+
+
+@pytest.mark.parametrize("fields", [{}, GUEST])
+async def test_a_cut_off_deletion_is_told_by_the_event(calendars, google, ask, fields):
+    dentist(google, **fields)
+    request = await ask("delete")
+    text = await calendars.outcome(request)
+    assert "was not deleted" in text and "email" not in text
+
+    google.events_by_id["e"]["etag"] = "newer"
+    text = await calendars.outcome(request)
+    assert "couldn't confirm" in text and "check the calendar" in text
+    assert ("may have been emailed" in text) == bool(fields)
+
+    google.events_by_id.clear()
+    text = await calendars.outcome(request)
+    assert "Dentist was deleted" in text
+    assert ("may have been emailed" in text) == bool(fields)
+    assert google.writes == []
+
+
+async def test_a_cut_off_change_is_told_by_the_event(calendars, google, ask):
+    dentist(google, **GUEST)
+    request = await ask("change")
+    text = await calendars.outcome(request)
+    assert "Dentist was not changed" in text and "email" not in text
+
+    google.events_by_id["e"]["etag"] = "newer"
+    assert "couldn't confirm" in await calendars.outcome(request)
+
+    google.events_by_id["e"]["summary"] = "Doctor"
+    text = await calendars.outcome(request)
+    assert "Dentist was changed" in text and "may have been emailed" in text
+
+    google.events_by_id.clear()
+    assert "couldn't confirm" in await calendars.outcome(request)
+
+
+@pytest.mark.parametrize("error", [TimeoutError(HOME), http_error(403, HOME)])
+async def test_a_cut_off_tap_is_unknown_if_the_event_cannot_be_read(
+    calendars, google, ask, error, caplog
+):
+    dentist(google)
+    request = await ask("delete")
+    google.before["get"] = [error]
+    text = await calendars.outcome(request)
+    assert "couldn't confirm" in text and HOME not in text + caplog.text
 
 
 # The fake itself

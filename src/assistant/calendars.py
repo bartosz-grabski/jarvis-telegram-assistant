@@ -6,6 +6,8 @@ its type may be logged or shown.
 
 import asyncio
 import hashlib
+import logging
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
@@ -16,7 +18,19 @@ from googleapiclient.errors import HttpError
 
 from assistant.config import Limits
 from assistant.drive import call_google
-from assistant.events import Event, days_of, from_google, has_values, midnight, starts_at
+from assistant.events import (
+    Event,
+    days_of,
+    from_google,
+    has_values,
+    midnight,
+    show_when,
+    starts_at,
+    version,
+    why_read_only,
+    without_ids,
+)
+from assistant.models import PendingEvent
 
 WAITS = (1, 2)  # seconds before the second and the third try
 TOO_FAST = (b'"rateLimitExceeded"', b'"userRateLimitExceeded"')
@@ -25,9 +39,12 @@ SWITCHED_OFF = (b'"accessNotConfigured"', b'"SERVICE_DISABLED"')
 GONE = (404, 410)
 TAKEN = 409  # an event with this ID exists, or did before it was deleted
 CHANGED = 412  # the event isn't the version that If-Match names
+ADDRESS = re.compile(r"\S@\S")
 DEFAULT_LIMITS = Limits()
 NOT_SET_UP = 'The calendar isn\'t set up yet. See "Google Calendar" in docs/features.md.'
 SERVICE_OFF = "The Google Calendar service isn't switched on in the bot's project."
+
+logger = logging.getLogger(__name__)
 
 
 # changed_since: nothing was saved, because the event is no longer as it was read.
@@ -45,6 +62,10 @@ class CalendarError(Exception):
 
 class CalendarClosed(CalendarError):
     """The calendar isn't listed in the settings, or the bot has no access or too little."""
+
+
+class TryAgain(CalendarError):
+    """A temporary failure. Nothing was sent, so the same request can work later."""
 
 
 class Calendars:
@@ -102,6 +123,29 @@ class Calendars:
         if item is None or item.get("status") == "cancelled":
             return None
         return from_google(calendar_id, item)
+
+    async def find_with_series(
+        self, calendar_id: str, event_id: str
+    ) -> tuple[Event | None, Event | None]:
+        """The event, and its series if it is one occurrence. An event that is gone has neither."""
+        event = await self.find(calendar_id, event_id)
+        if event is None or not event.series_id:
+            return event, None
+        return event, await self.find(calendar_id, event.series_id)
+
+    async def name(self, calendar_id: str) -> str:
+        """For the user. A number if the name can't be read or would show an address."""
+        number = self._ids.index(self.require(calendar_id)) + 1
+        name = ""
+        try:
+            request = self._service.events().list(calendarId=calendar_id, maxResults=1)
+            name = (await self._call(calendar_id, request)).get("summary", "").strip()
+        except Exception as error:
+            logger.warning("A calendar's name was not read: %s", type(error).__name__)
+        ids = {id.casefold() for id in self._ids}
+        if not name or name.casefold() in ids or ADDRESS.search(name):
+            return f"calendar {number}"
+        return name
 
     async def occurrences(
         self, series: Event, since: datetime, cancelled: bool = False
@@ -193,6 +237,68 @@ class Calendars:
 
         saved, _ = await self._write(id, request, look)
         return saved
+
+    # After a tap. These give the message for the user, which never says more than is known.
+
+    async def carry_out(self, request: PendingEvent) -> str:
+        """Do it if the event is still as it was shown. Raises TryAgain if nothing was sent."""
+        nothing = f"Nothing was {_verb(request)}."
+        try:
+            event, series = await self.find_with_series(request.calendar_id, request.event_id)
+        except CalendarClosed as error:
+            return f"{error} {nothing}"
+        except Exception as error:
+            logger.warning("Button %s: no event was read: %s", request.id, type(error).__name__)
+            raise TryAgain(f"I couldn't read the event in Google Calendar. {nothing}") from None
+        if event is None:
+            if request.action == "delete":
+                return f"{request.title} was already gone from the calendar."
+            return f"{request.title} is no longer in the calendar. {nothing}"
+        if why_not := why_read_only(without_ids(event, self._ids)):
+            return f"{why_not} {nothing}"
+        if version(event, series) != request.version:
+            return _changed_since(request, nothing)
+        try:
+            saved, now = await self._carry_out(request, event)
+        except CalendarClosed as error:
+            return f"{error} {nothing}"
+        except HttpError as error:
+            logger.warning("Button %s was refused: %s", request.id, type(error).__name__)
+            if _is_busy(error) or _has_reason(error, USED_UP):
+                why = "Google Calendar is getting too many requests."
+                raise TryAgain(f"{why} {nothing}") from None
+            return f"Google Calendar refused it. {nothing}"
+        if saved == "changed_since":
+            return _changed_since(request, nothing)
+        if saved == "unknown":
+            return unconfirmed(request)
+        shown = now or event
+        # Not that they were emailed, because Google doesn't say.
+        told = " I asked Google to email the guests." if request.tell else ""
+        return f"{_verb(request).capitalize()} {shown.title}, {show_when(shown, self._zone)}.{told}"
+
+    async def _carry_out(self, request: PendingEvent, event: Event) -> tuple[Saved, Event | None]:
+        """`event` was just read, so its etag is the one that Google compares."""
+        if request.action == "delete":
+            return await self.delete(event, request.tell), None
+        return await self.patch(event, request.body, request.tell)
+
+    async def outcome(self, request: PendingEvent) -> str:
+        """What the event shows about a tap that was cut off."""
+        try:
+            event, series = await self.find_with_series(request.calendar_id, request.event_id)
+            if event and version(event, series) == request.version:
+                return f"{request.title} was not {_verb(request)}."
+            if request.action == "delete":
+                done = event is None
+            else:
+                done = event is not None and has_values(event, request.body)
+        except Exception as error:
+            logger.warning("Button %s was not checked: %s", request.id, type(error).__name__)
+            done = False
+        if not done:
+            return unconfirmed(request)
+        return f"{request.title} was {_verb(request)}.{_maybe_told(request)}"
 
     async def _insert(self, event_id: str, body: dict) -> tuple[Saved, Event | None]:
         """`changed_since` means that the ID belongs to a deleted event."""
@@ -336,6 +442,26 @@ class Calendars:
             f"I can't open calendar {number} in the settings. Share it with {self._address} as "
             '"Make changes and see event details".'
         ) from None
+
+
+def unconfirmed(request: PendingEvent) -> str:
+    what = f"{request.title} was {_verb(request)}"
+    return f"I couldn't confirm whether {what}.{_maybe_told(request)} Please check the calendar."
+
+
+def _verb(request: PendingEvent) -> str:
+    return "deleted" if request.action == "delete" else "changed"
+
+
+def _maybe_told(request: PendingEvent) -> str:
+    return " The guests may have been emailed." if request.tell else ""
+
+
+def _changed_since(request: PendingEvent, nothing: str) -> str:
+    return (
+        f"{request.title} has changed since I asked you. {nothing} "
+        "If you still want it, ask me again."
+    )
 
 
 def _who(tell: bool) -> str:

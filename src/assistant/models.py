@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime, time
-from typing import Literal
+from typing import Any, Literal
 
 type EditStatus = Literal["writing", "applied", "undone", "failed", "unknown", "skipped"]
 type RequestStatus = Literal["waiting", "approved", "cancelled"]
@@ -74,6 +74,32 @@ class PendingFile:
     expires_at: datetime
     status: RequestStatus = "waiting"
     claimed_at: datetime | None = None
+
+
+@dataclass
+class PendingEvent:
+    """A change or deletion of an event, waiting for Confirm or Delete, or for Cancel or Keep.
+
+    `version` is of the event and its series as shown. `body` is Google's, and empty to delete.
+    """
+
+    id: str
+    action: Literal["change", "delete"]
+    scope: Literal["this", "following", "all"]
+    calendar_id: str
+    event_id: str
+    version: str
+    title: str
+    body: dict[str, Any]
+    tell: bool  # Google emails the guests
+    expires_at: datetime
+    status: RequestStatus = "waiting"
+    claimed_at: datetime | None = None
+
+    @property
+    def labels(self) -> tuple[str, str]:
+        """Of the button that does it, and of the one that doesn't."""
+        return ("Delete", "Keep") if self.action == "delete" else ("Confirm", "Cancel")
 
 
 @dataclass

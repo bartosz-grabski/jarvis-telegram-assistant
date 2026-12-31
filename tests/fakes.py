@@ -428,6 +428,7 @@ class FakeCalendar:
     by the next calls, one each. `calls` lists every call by name and calendar.
     `before` and `after` hold what happens at the next calls of a name, one each: an error to raise
     or a function to run. After the call, an error means that the work was done but the answer lost.
+    `names` holds the calendars' names. Without one it is the ID, as for a person's own calendar.
     """
 
     def __init__(
@@ -451,6 +452,7 @@ class FakeCalendar:
         self.zone = WARSAW
         self.page_size = 250
         self.calls: list[tuple[str, str]] = []
+        self.names: dict[str, str] = {}
         self.calendar_error: dict[str, int] = {}
         self.errors: list[Exception] = []
         self.before: dict[str, list[Exception | Callable[[], Any]]] = {}
@@ -498,7 +500,8 @@ class FakeCalendar:
             if orderBy != "startTime" or not singleEvents:
                 raise http_error(400)
             found.sort(key=lambda e: self._time(e["start"]))
-        return {"accessRole": self._role} | self._page(found, **page)
+        about = {"accessRole": self._role, "summary": self.names.get(calendar, calendar)}
+        return about | self._page(found, **page)
 
     def _page(
         self,
