@@ -1,8 +1,11 @@
 """Check what the bot can do with a Google Calendar that is shared with it.
 
 Use a new, empty calendar, never your own: the script refuses one with events. It deletes what it
-makes. Needs `gcloud auth application-default login` and the Google Calendar service in the bot's
-project. Share the calendar with the bot's address as "Make changes and see event details".
+makes. Share the calendar with the bot's address as "Make changes and see event details".
+
+Needs `gcloud auth application-default login`, and the Google Calendar service in the bot's project:
+
+    gcloud services enable calendar-json.googleapis.com --project=PROJECT_ID
 
     uv run python scripts/calendar_access_test.py --calendar YOUR_CALENDAR_ID
     uv run python scripts/calendar_access_test.py --calendar YOUR_CALENDAR_ID --guest
@@ -38,6 +41,10 @@ SWITCHED_OFF = (
     "The Google Calendar service isn't switched on in the bot's project, or was only just "
     "switched on. Then wait a few minutes."
 )
+WRONG_PERMISSION = (
+    "The bot can open this calendar, but not with the right permission. Share it as "
+    '"Make changes and see event details". A change can take a few minutes to work.'
+)
 
 
 @dataclass(frozen=True)
@@ -56,7 +63,7 @@ class _Calendar:
         self._made: list[str] = []
 
     def all(self) -> list[dict]:
-        """Raises ScriptError if the calendar can't be opened."""
+        """Without cancelled events. Raises ScriptError if the bot can't read and change them."""
         found: list[dict] = []
         token = None
         while True:
@@ -69,7 +76,9 @@ class _Calendar:
                 if error.status_code in (403, 404):
                     raise ScriptError(NOT_SHARED) from None
                 raise
-            found += page.get("items", [])
+            if page.get("accessRole") not in ("writer", "owner"):
+                raise ScriptError(WRONG_PERMISSION)
+            found += _live(page.get("items", []))
             token = page.get("nextPageToken")
             if not token:
                 return found
@@ -95,7 +104,7 @@ class _Calendar:
 
     def occurrences(self, id: str) -> list[dict]:
         found = self._events.instances(calendarId=self._id, eventId=id).execute()["items"]
-        return sorted(found, key=lambda event: event["originalStartTime"]["dateTime"])
+        return sorted(_live(found), key=lambda event: event["originalStartTime"]["dateTime"])
 
     def clean_up(self) -> None:
         """Delete everything made here, and say so if that fails."""
@@ -109,6 +118,11 @@ class _Calendar:
                 left += 1
         if left:
             print(f'Delete by hand: {left} event(s) titled "{TITLE}".', file=sys.stderr)
+
+
+def _live(events: list[dict]) -> list[dict]:
+    """Google can list cancelled occurrences too, without even a start."""
+    return [event for event in events if event.get("status") != "cancelled"]
 
 
 def _send(request: Any, etag: str) -> Any:
@@ -160,6 +174,8 @@ def _ask(question: str, find: Callable[..., str], events: _Calendar, start: date
         return Finding(question, find(events, start))
     except HttpError as error:
         return Finding(question, f"couldn't tell (status {error.status_code})")
+    except Exception as error:
+        return Finding(question, f"couldn't tell ({type(error).__name__})")
 
 
 def _basics(events: _Calendar, start: datetime) -> Finding:

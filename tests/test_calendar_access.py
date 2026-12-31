@@ -30,6 +30,8 @@ class FakeCalendar:
         fail_on: str = "",
         error: Exception | None = None,
         ignores_etags: bool = False,
+        role: str = "writer",
+        cancelled: dict | None = None,
     ) -> None:
         self.events_by_id = {e["id"]: {"etag": "0", **e} for e in events or []}
         self.moved: dict[str, dict] = {}  # occurrences changed by hand
@@ -37,12 +39,17 @@ class FakeCalendar:
         self._refuse, self._fail_on, self._error = refuse, fail_on, error
         self._ignores_etags = ignores_etags
         self._version = 0
+        self._role = role
+        self._cancelled = cancelled  # listed with every series, as Google may do
 
     def events(self) -> FakeCalendar:
         return self
 
     def list(self, *, calendarId: str, **_: Any) -> Request:
-        return self._request("list", lambda _: {"items": [*self.events_by_id.values()]})
+        return self._request("list", lambda _: self._listed())
+
+    def _listed(self) -> dict:
+        return {"accessRole": self._role, "items": [*self.events_by_id.values()]}
 
     def get(self, *, calendarId: str, eventId: str) -> Request:
         return self._request("get", lambda _: dict(self._find(eventId)))
@@ -76,7 +83,17 @@ class FakeCalendar:
         return self._request("delete", delete)
 
     def instances(self, *, calendarId: str, eventId: str, **_: Any) -> Request:
-        return self._request("instances", lambda _: {"items": self._occurrences(eventId)})
+        return self._request("instances", lambda _: self._with_cancelled(eventId))
+
+    def _with_cancelled(self, id: str) -> dict:
+        extra = []
+        if self._cancelled is not None:
+            # Google promises only these fields for a cancelled occurrence.
+            for occurrence in self.moved.values():
+                kept = {k: occurrence[k] for k in ("id", "recurringEventId", "originalStartTime")}
+                extra.append(kept | {"status": "cancelled"} | self._cancelled)
+        listed = {event["id"] for event in extra}
+        return {"items": [e for e in self._occurrences(id) if e["id"] not in listed] + extra}
 
     def _request(self, name: str, action: Callable[[dict], Any]) -> Request:
         def run(headers: dict) -> Any:
@@ -149,6 +166,30 @@ def test_a_service_that_is_off_is_not_taken_for_a_missing_share():
         check(FakeCalendar(fail_on="list", error=off), "test")
 
 
+@pytest.mark.parametrize("role", ["reader", "writerWithoutPrivateAccess", "freeBusyReader"])
+def test_the_wrong_permission_is_explained(role):
+    calendar = FakeCalendar(role=role)
+    with pytest.raises(ScriptError, match="Make changes and see event details"):
+        check(calendar, "test")
+    assert calendar.writes == []
+
+
+def test_cancelled_events_do_not_count():
+    gone = {"id": "old", "status": "cancelled"}
+    assert len(check(FakeCalendar(events=[gone]), "test")) == 7
+    assert len(check_guest(FakeCalendar(events=[gone, GUEST_EVENT]), "test")) == 3
+
+
+@pytest.mark.parametrize("extra", [{}, {"start": {"dateTime": "2027-02-01T14:00:00+00:00"}}])
+def test_a_cancelled_occurrence_is_not_taken_for_a_live_one(extra):
+    found = answers(check(FakeCalendar(cancelled=extra), "test"))
+    assert found["And to one moved by hand when its series is split?"].startswith("it is gone")
+    assert found["And to one that was moved by hand before?"] in (
+        "it is gone",
+        "it went back to the series' time",
+    )
+
+
 def test_errors_never_quote_the_calendar():
     with pytest.raises(ScriptError) as caught:
         check(FakeCalendar(refuse=404), "secret-calendar-id")
@@ -178,10 +219,12 @@ def test_everything_it_made_is_deleted_even_after_a_failure():
     assert calendar.events_by_id == {}
 
 
-def test_events_are_deleted_when_the_connection_breaks():
+def test_a_broken_connection_keeps_the_answers_so_far():
     calendar = FakeCalendar(fail_on="instances", error=TimeoutError())
-    with pytest.raises(TimeoutError):
-        check(calendar, "test")
+    found = list(answers(check(calendar, "test")).values())
+    assert found == ["yes", "yes", "yes", "refused with status 409"] + (
+        ["couldn't tell (TimeoutError)"] * 3
+    )
     assert calendar.events_by_id == {}
 
 
