@@ -6,7 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from assistant.config import Limits
+from assistant.config import INSTRUCTION_LETTERS, Limits
+from assistant.contents import MAX_TEXT
+from assistant.sheets import MAX_COLUMNS, MAX_ROWS
 from assistant.tools import build_registry
 
 ROOT = Path(__file__).parent.parent
@@ -46,9 +48,14 @@ def rows(text: str) -> dict[str, list[str]]:
     return {name: [cell.strip() for cell in cells.split(" | ")] for name, cells in found}
 
 
-def test_every_setting_is_explained():
-    names = set(re.findall(r'^variable "(\w+)"', VARIABLES, re.MULTILINE))
-    assert names - set(rows(SETTINGS)) == set()
+def test_every_setting_is_explained_with_its_default():
+    blocks = re.findall(r'^variable "(\w+)" \{\n(.*?)^\}', VARIABLES, re.MULTILINE | re.DOTALL)
+    defaults = {}
+    for name, block in blocks:
+        default = re.search(r"^  default\s+= (.+)$", block, re.MULTILINE)
+        defaults[name] = default[1] if default else "none"
+    shown = {n: cells[0].strip("`") for n, cells in rows(SETTINGS).items() if "." not in n}
+    assert shown == defaults
 
 
 def test_every_limit_is_explained_with_its_default():
@@ -108,3 +115,13 @@ def test_a_renamed_heading_is_noticed(tmp_path):
     page.parent.mkdir()
     page.write_text("## New name\n[old](#old-name) [new](#new-name) [gone](gone.md)")
     assert broken_links([page]) == ["docs/page.md: #old-name", "docs/page.md: gone.md"]
+
+
+def test_numbers_in_features_match_the_code():
+    numbers = {
+        "Google Sheets": [f"{MAX_ROWS} rows", f"{MAX_COLUMNS} columns"],
+        "Files and photos": [f"{MAX_TEXT:,} characters"],
+        "Personal instructions": [f"{INSTRUCTION_LETTERS:,} characters"],
+    }
+    found = sections(FEATURES)
+    assert [(n, t) for n, texts in numbers.items() for t in texts if t not in found[n]] == []

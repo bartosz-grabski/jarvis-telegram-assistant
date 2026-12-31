@@ -36,7 +36,7 @@ You don't need to write these yourself.
 
 | Setting | Default | What it does | Filled in by |
 |---|---|---|---|
-| `owner_id` | none | Your Telegram ID, from `CHAT_ID` in `.env.telegram`. Jarvis answers only this person | `deploy.py` |
+| `owner_id` | none | Your Telegram ID, from `CHAT_ID` in `.env.telegram`. Jarvis answers only this person. If you change `CHAT_ID` later, change this line too | `deploy.py` |
 | `image` | `""` | The version of the app that runs. Don't remove the line: without it, Terraform removes the service | `deploy.py` |
 
 ## Limits
@@ -53,7 +53,7 @@ Write them together in `limits`, without `limits.` in front. All are whole numbe
 | `limits.daily_runs` | 100 | requests a day | More are refused until midnight in your time zone. It limits the number of requests, not what they cost |
 | `limits.approval_hours` | 24 | hours | How long buttons work |
 | `limits.idle_hours` | 4 | hours | After this long without a message, the next one starts a new chat |
-| `limits.file_mb` | 10 | MB | The biggest file that Jarvis reads |
+| `limits.file_mb` | 10 | MB | The biggest file that Jarvis reads. Telegram gives bots only files of up to 20 MB, so a higher value helps only for files in the folder |
 | `limits.pdf_pages` | 50 | pages | The longest PDF that Jarvis reads |
 | `limits.wrap_up` | 135 | seconds | Internal: when Claude is told to finish. Keep it below `stop` |
 | `limits.google_call` | 15 | seconds | Internal: how long one call to Google may take |

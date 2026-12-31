@@ -48,7 +48,7 @@ Jarvis records every change it makes to a sheet. Undo takes back the latest one,
 
 ## Files and photos
 
-Jarvis answers questions about files that you send in the chat or keep in the folder: photos, PDFs, text files, Google Docs and Slides, and Word, Excel and PowerPoint files. It can save something from a file to a sheet, or set a reminder from it, if you ask.
+Jarvis answers questions about files that you send in the chat or keep in the folder: photos, PDFs, text files, Google Docs and Slides, and Word, Excel and PowerPoint files. Pictures can be JPEG, PNG, WebP or GIF, and Office files docx, xlsx or pptx. It can save something from a file to a sheet, or set a reminder from it, if you ask.
 
 **Try it:** a photo of a receipt with "How much was the soil?"
 
@@ -56,11 +56,11 @@ Jarvis answers questions about files that you send in the chat or keep in the fo
 
 **Settings and limits:** `limits.file_mb` and `limits.pdf_pages`. Only the first 200,000 characters of a long text or Office file are read, and Jarvis says so. Each question about a file reads it again, so big files cost more.
 
-**It can't:** change these files, listen to voice notes, watch videos, or open a file that needs a password.
+**It can't:** open older Office files (doc, xls, ppt) or HEIC photos, which iPhones make, unless you save them in another format. A photo sent in Telegram as a photo, not as a file, is already a JPEG. It also can't change these files, listen to voice notes, watch videos, or open a file that needs a password.
 
 ## Reminders
 
-A reminder sends a text at a set time, once or every day, week or month. Its message has two buttons. **Done** only confirms, and a repeating reminder still comes again. **Snooze** sends it again in an hour, unless its next regular time is sooner. Reminders don't use Claude, so they cost nothing there and work even after the daily limit.
+A reminder sends a text at a set time, once or every day, week or month. Its message has two buttons. **Done** only confirms, and a repeating reminder still comes again. **Snooze** sends it again in an hour, unless its next regular time is sooner. Sending one doesn't use Claude, so it costs nothing there and works even after the daily limit. Setting, moving or cancelling one is a normal request.
 
 **Try it:** "Remind me tomorrow at 15 to call the dentist", "Which reminders do I have?", "Move it to 16", "Cancel the dentist one"
 
@@ -68,7 +68,7 @@ A reminder sends a text at a set time, once or every day, week or month. Its mes
 
 **Settings and limits:** `time_zone`, and `limits.approval_hours` for the buttons. Jarvis looks every minute for what is due. A message that is more than 5 minutes late says so.
 
-**It can't:** do work that needs judgement at a set time, such as "every Friday, sum up my week". Its text is fixed when you set it.
+**It can't:** repeat every year or every few days or weeks. It also can't do work that needs judgement at a set time, such as "every Friday, sum up my week". Its text is fixed when you set it.
 
 ## Sheet checks
 
@@ -80,9 +80,16 @@ A sheet check looks at a column of dates at a set time, and writes to you only i
 
 | Column | Example | Rules |
 |---|---|---|
-| A name for each row | Calathea | |
-| The next due date | 2026-12-25 | Real dates, not text. Usually a formula, such as the last date plus 4 days |
+| A name for each row | Calathea | A row without a name is skipped |
+| The next due date | 2026-12-25 | Real dates, not text, with at least one when you set up the check. A formula that uses the next column |
 | The date it was last done | 2026-12-21 | Typed dates, not formulas, because Done writes here |
+
+**The due date must change when the last column is filled in.** The check looks only at the due date, and Done writes only in the last column. If you type the due dates yourself, a row that is done is listed again at every check. With the date it was last done in column C, use a formula such as:
+
+- for something that repeats, here every 4 days: `=C2+4`
+- for something that happens once, with its date typed in column B: `=IF(C2="", B2, "")`
+
+In some countries, Google Sheets needs `;` instead of `,` in a formula. When no row has a due date left, the check says that it found none, so cancel it or add a new row.
 
 **Settings and limits:** `time_zone`, and `limits.approval_hours` for the buttons. If Google is down, the check keeps trying for up to an hour. If the sheet still can't be read, Jarvis says so and tries again the next day.
 
