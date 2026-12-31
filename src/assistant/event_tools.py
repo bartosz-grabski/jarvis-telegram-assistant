@@ -8,14 +8,22 @@ import logging
 from collections.abc import Awaitable, Sequence
 from contextlib import suppress
 from dataclasses import replace
-from datetime import MAXYEAR, MINYEAR, date, datetime
+from datetime import MAXYEAR, MINYEAR, date, datetime, time
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from pydantic import AfterValidator, Field, StringConstraints
+from pydantic import AfterValidator, Field, StringConstraints, model_validator
 
 from assistant.calendars import NOT_SET_UP, CalendarClosed, CalendarError, Calendars, SavedPart
+from assistant.event_reminders import (
+    Step,
+    after_look,
+    is_after_start,
+    is_unsent,
+    remind_at,
+    skip_passed,
+)
 from assistant.events import (
     Event,
     EventRepeat,
@@ -29,7 +37,7 @@ from assistant.events import (
     with_end,
     without_ids,
 )
-from assistant.models import PendingEvent
+from assistant.models import EventLink, PendingEvent, Schedule
 from assistant.series import (
     CANNOT_COUNT,
     CANNOT_SPLIT,
@@ -83,6 +91,20 @@ WHOLE = {
     "following": "this and the following events",
     "all": "all events of this series",
 }
+WHEN = (
+    "They must say when to remind them. Nothing was saved. Unless they already said it, ask. Then "
+    "give minutes_before, or days_before and at."
+)
+ONE_OR_EVERY = (
+    "This event repeats, and they must say whether to remind them of one event or of every one. "
+    "Nothing was saved. Unless they already said it, use ask_choice with: only this event, every "
+    "event. Then give every_occurrence."
+)
+NEEDS_AN_EVENT = (
+    "This id is the whole series. Nothing was saved. To remind them of one event, find that "
+    "event's own id with list_events."
+)
+CHANGE_TRIES = 3
 LABELS = {"summary": "Title", "location": "Place", "description": "Description"}
 RECORD_SECONDS = 5  # A slow store must not hold up a run that is being stopped.
 
@@ -160,6 +182,48 @@ class DeleteEvent(ReadEvent):
         None,
         description="Only for a repeating event, and required there. following is this event and "
         "those after it.",
+    )
+
+
+class ReminderTimes(Input):
+    """When to remind of an event."""
+
+    minutes_before: int | None = Field(
+        None, ge=0, le=40320, description="Before the event starts. Not for an all-day event."
+    )
+    days_before: int | None = Field(
+        None, ge=0, le=60, description="Together with at. 0 is the day of the event."
+    )
+    at: str | None = Field(
+        None,
+        pattern=r"^([01]\d|2[0-3]):[0-5]\d$",
+        description="Local time, HH:MM, for days_before.",
+    )
+
+    @model_validator(mode="after")
+    def _one_way(self) -> ReminderTimes:
+        if (self.days_before is None) != (self.at is None):
+            raise ValueError("give days_before and at together")
+        if self.minutes_before is not None and self.at is not None:
+            raise ValueError("give minutes_before, or days_before and at, but not both")
+        return self
+
+    @property
+    def for_event(self) -> dict[str, Any]:
+        """As in an EventLink. Empty if none was given."""
+        if self.minutes_before is None and self.at is None:
+            return {}
+        return {
+            "minutes_before": self.minutes_before,
+            "days_before": self.days_before,
+            "at": time.fromisoformat(self.at) if self.at else None,
+        }
+
+
+class CreateEventReminder(ReadEvent, ReminderTimes):
+    every_occurrence: bool | None = Field(
+        None,
+        description="Only for a repeating event, and required there. false is only this event.",
     )
 
 
@@ -476,6 +540,156 @@ async def _save(
     )
 
 
+# Reminders
+
+
+async def _create_event_reminder(args: CreateEventReminder, ctx: ToolContext) -> ToolOutcome:
+    calendars, times = _calendars(ctx), args.for_event
+    if not times:
+        raise ToolError(WHEN)
+    event, series = await _reading(_find(calendars, args), ctx)
+    every = bool(args.every_occurrence)
+    if event.series_id or event.rule:
+        if args.every_occurrence is None:
+            raise ToolError(ONE_OR_EVERY)
+        if event.rule and not every:
+            raise ToolError(NEEDS_AN_EVENT)
+        series = event if event.rule else series
+        if series is None:
+            raise ToolError(GONE)
+    elif every:
+        raise ToolError(
+            "This event doesn't repeat, so leave out every_occurrence. Nothing was saved."
+        )
+    link = EventLink(event.calendar_id, "" if every else event.id, every=every)
+    if series:
+        link = replace(
+            link,
+            original_start="" if every else event.original_start,
+            series_id=series.id,
+            series_start=series.start.isoformat(),
+            series_zone=series.zone,
+        )
+    step = await _start(link, times, ctx)
+    schedule = Schedule(uuid4().hex, event.title, "event_reminder", step.next_look, event=step.link)
+    await ctx.store.save_schedule(schedule)
+    return await saved_reminder(schedule, "Saved", ctx)
+
+
+async def change_event_reminder(
+    schedule: Schedule, times: dict[str, Any], ctx: ToolContext
+) -> Schedule:
+    """With other times, which count from now on, also if it was sent already."""
+    if schedule.event.snooze_of:
+        raise ToolError(
+            "This one was snoozed, so its time can't be changed. Nothing was saved. You can "
+            "cancel it, or change the reminder it came from."
+        )
+    for _ in range(CHANGE_TRIES):
+        step = await _start(schedule.event, times, ctx)
+        if await ctx.store.move_schedule(
+            schedule.id,
+            schedule.next_at,
+            step.next_look,
+            event=step.link,
+            read=schedule.event,
+        ):
+            return replace(schedule, next_at=step.next_look, event=step.link)
+        # The app looked at the event in the meantime, or the reminder is gone.
+        found = [s for s in await ctx.store.schedules() if s.id == schedule.id]
+        if not found:
+            break
+        schedule = found[0]
+    raise ToolError("This reminder just changed. Nothing was saved. Look with list_schedules.")
+
+
+async def _start(link: EventLink, times: dict[str, Any], ctx: ToolContext) -> Step:
+    """The first look with these times. Its link is never None."""
+    calendars, zone, now = _calendars(ctx), ctx.owner.time_zone, ctx.clock()
+    link = replace(link, **times)
+    linked = await _reading(calendars.look(link, now), ctx)
+    if not linked.events:
+        raise ToolError(f"{GONE} Nothing was saved.")
+    about = linked.series if link.every else linked.events
+    if link.minutes_before is not None and any(event.all_day for event in about):
+        raise ToolError(
+            "An all-day event has no start time, so give days_before and at instead of "
+            "minutes_before. Nothing was saved. Ask them for the time if they didn't say it."
+        )
+    if link.minutes_before is None and any(is_after_start(link, event, zone) for event in about):
+        raise ToolError(
+            f"{link.at:%H:%M} that day is after the event starts, so the reminder would come too "
+            "late. Nothing was saved. Tell them, and ask for another time."
+        )
+    link = replace(link, announced={}, paused=False)
+    if link.every:
+        link = skip_passed(link, linked.events, now, zone, linked.series)
+    elif (when := remind_at(link, linked.events[0], zone)) <= now:
+        raise ToolError(
+            f"The time for this reminder, {_local(when, zone)}, has already passed. It is now "
+            f"{_local(now, zone)}. Nothing was saved. Tell them, and offer another time."
+        )
+    step = after_look(link, linked.events, now, zone, linked.series)
+    if step.link is None or not is_unsent(step.link):
+        raise ToolError(
+            "The time for this reminder has already passed for all events that are left. Nothing "
+            "was saved. Tell them, and offer another time."
+        )
+    return step
+
+
+async def _reading[T](call: Awaitable[T], ctx: ToolContext) -> T:
+    """So that a failure isn't taken for one while saving."""
+    try:
+        return await call
+    except ToolError, CalendarError:
+        raise
+    except Exception as error:
+        # Only the type: the message can quote the calendar's ID.
+        logger.warning("Run %s: no event was read: %s", ctx.run_id, type(error).__name__)
+        raise ToolError(
+            "I couldn't read the event in Google Calendar. Nothing was saved. Tell them to try "
+            "again later."
+        ) from None
+
+
+async def saved_reminder(schedule: Schedule, verb: str, ctx: ToolContext) -> ToolOutcome:
+    described = describe_reminder(schedule, ctx.owner.time_zone)
+    # One that was made before its event was ever looked at has no time yet.
+    when = f", next at {described['remind_at']}" if "remind_at" in described else ""
+    await _record(ctx, f"{verb} the event reminder {schedule.title}{when}.")
+    return ToolOutcome(f"Saved. {_json(described)}")
+
+
+def describe_reminder(schedule: Schedule, zone: ZoneInfo) -> dict[str, Any]:
+    """Without IDs of the calendar, and without the next look, which isn't when it is sent."""
+    link = schedule.event
+    described = {"id": schedule.id, "title": schedule.title, "kind": schedule.kind}
+    described["event"] = link.title
+    if link.starts_at:
+        starts = link.starts_at.astimezone(zone)
+        described["starts"] = f"{starts:%Y-%m-%d}" if link.all_day else _local(starts, zone)
+    remind = schedule.next_at if link.snooze_of else link.remind_at
+    if remind:
+        described["remind_at"] = _local(remind, zone)
+    if link.minutes_before is not None:
+        described["minutes_before"] = link.minutes_before
+    elif link.at:
+        described |= {"days_before": link.days_before, "at": f"{link.at:%H:%M}"}
+    return described | _filled(
+        {
+            "every_occurrence": link.every,
+            "snoozed": bool(link.snooze_of),
+            "already_sent": not link.snooze_of and bool(link.starts_at) and not is_unsent(link),
+            "calendar_closed": link.paused,
+        }
+    )
+
+
+def _local(moment: datetime, zone: ZoneInfo) -> str:
+    return f"{moment.astimezone(zone):%Y-%m-%d %H:%M}"
+
+
 def _calendars(ctx: ToolContext) -> Calendars:
     if ctx.calendars is None or not ctx.calendars.ids:
         raise CalendarClosed(NOT_SET_UP)
@@ -552,6 +766,16 @@ TOOLS: list[Tool] = [
         ChangeEvent,
         "write",
         _change_event,
+    ),
+    Tool(
+        "create_event_reminder",
+        "Remind the user of an event in their calendar with a message. It follows the event if "
+        "that moves, so use this and not create_reminder for anything in the calendar. Works for "
+        "every event you can read, also one you can't change. Give minutes_before, or days_before "
+        "and at. If they didn't say when, ask. For every event of a series, it goes on by itself.",
+        CreateEventReminder,
+        "write",
+        _create_event_reminder,
     ),
     Tool(
         "delete_event",

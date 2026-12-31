@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -12,6 +13,7 @@ import pytest
 from assistant.calendars import Calendars
 from assistant.config import Limits
 from assistant.events import Event, from_google, version, why_read_only
+from assistant.models import Schedule
 from assistant.store import MemoryStore
 from assistant.tools import ONLY_SENT, ToolContext, ToolOutcome, build_registry
 from tests.fakes import ADA, WARSAW, FakeCalendar, FakeTelegram, http_error
@@ -858,3 +860,210 @@ async def test_a_store_that_hangs_does_not_hold_up_a_stop(call, google, store, m
     monkeypatch.setattr("assistant.event_tools.RECORD_SECONDS", 0.01)
     async with asyncio.timeout(5):
         await stopped_during(google, "insert", call("create_event", title="Dentist", start=DAY))
+
+
+# Reminders
+
+
+async def reminders(store) -> list[Schedule]:
+    return await store.schedules()
+
+
+async def remind(call, id: str = "e", **fields: Any) -> dict:
+    outcome = await call("create_event_reminder", calendar=1, id=id, **fields)
+    assert not outcome.is_error and outcome.content.startswith("Saved. "), outcome.content
+    return json.loads(outcome.content.removeprefix("Saved. "))
+
+
+async def not_reminded(call, store, id: str = "e", **fields: Any) -> str:
+    before = await store.schedules()
+    said = await error(call("create_event_reminder", calendar=1, id=id, **fields))
+    assert await store.schedules() == before
+    return said
+
+
+def warsaw(text: str) -> datetime:
+    return datetime.fromisoformat(f"2027-{text}").replace(tzinfo=WARSAW)
+
+
+async def test_a_reminder_of_an_event(call, google, store, actions):
+    add(google, "e", summary="Dentist", location="12 High Street")
+    shown = await remind(call, minutes_before=30)
+    [saved] = await reminders(store)
+    assert shown == {
+        "id": saved.id,
+        "title": "Dentist",
+        "kind": "event_reminder",
+        "event": "Dentist",
+        "starts": f"{DAY} 14:00",
+        "remind_at": f"{DAY} 13:30",
+        "minutes_before": 30,
+    }
+    assert json.loads((await call("list_schedules")).content) == [shown]
+    assert (saved.event.calendar_id, saved.event.event_id) == (HOME, "e")
+    assert saved.next_at == NOW + timedelta(minutes=5)
+    assert await actions() == [f"Saved the event reminder Dentist, next at {DAY} 13:30."]
+
+
+async def test_a_reminder_days_before(call, google, store):
+    google.add(HOME, "e", "2027-01-10", "2027-01-11", summary="Fair")
+    shown = await remind(call, days_before=1, at="18:00")
+    assert (shown["remind_at"], shown["starts"]) == ("2027-01-09 18:00", "2027-01-10")
+    assert (shown["days_before"], shown["at"]) == (1, "18:00")
+    assert (await remind(call, days_before=0, at="08:00"))["remind_at"] == "2027-01-10 08:00"
+
+
+@pytest.mark.parametrize(
+    ("fields", "why"),
+    [
+        ({}, "when"),
+        ({"minutes_before": 30, "days_before": 1, "at": "18:00"}, "not both"),
+        ({"days_before": 1}, "at"),
+        ({"at": "18:00"}, "days_before"),
+        ({"minutes_before": -5}, "minutes_before"),
+        ({"minutes_before": 300}, "already passed"),
+        ({"days_before": 1, "at": "18:00"}, "already passed"),
+        ({"days_before": 0, "at": "18:00"}, "after the event starts"),
+        ({"minutes_before": 30, "every_occurrence": True}, "doesn't repeat"),
+    ],
+)
+async def test_a_reminder_that_makes_no_sense_saves_nothing(call, google, store, fields, why):
+    add(google, "e")
+    assert why in await not_reminded(call, store, **fields)
+
+
+async def test_an_all_day_event_needs_a_time_of_day(call, google, store):
+    google.add(HOME, "e", "2027-01-10", "2027-01-11")
+    said = await not_reminded(call, store, minutes_before=30)
+    assert "all-day" in said and "days_before" in said
+
+
+async def test_a_reminder_of_a_repeating_event_needs_to_know_which(call, google, store):
+    add_series(google)
+    one = "s_20270105T130000Z"
+    said = await not_reminded(call, store, one, minutes_before=30)
+    assert "ask_choice" in said and "every_occurrence" in said
+    assert "ask_choice" in await not_reminded(call, store, "s", minutes_before=30)
+    said = await not_reminded(call, store, "s", minutes_before=30, every_occurrence=False)
+    assert "whole series" in said
+    assert "every_occurrence" not in await remind(
+        call, one, minutes_before=30, every_occurrence=False
+    )
+    [saved] = await reminders(store)
+    assert (saved.event.event_id, saved.event.series_id, saved.event.every) == (one, "s", False)
+    assert saved.event.original_start and saved.event.series_start
+
+
+@pytest.mark.parametrize("id", ["s", "s_20270106T130000Z"])
+async def test_a_reminder_of_every_occurrence_skips_one_whose_time_has_passed(
+    call, google, store, id
+):
+    add_series(google)
+    shown = await remind(call, id, minutes_before=300, every_occurrence=True)
+    assert shown["every_occurrence"] and shown["starts"] == f"{NEXT} 14:00"
+    [saved] = await reminders(store)
+    assert saved.next_at > NOW and warsaw("01-04 14:00") in saved.event.announced.values()
+
+
+async def test_a_reminder_of_every_occurrence_when_none_is_left(call, google, store):
+    add(google, "s", recurrence=["RRULE:FREQ=DAILY;COUNT=1"])
+    said = await not_reminded(call, store, "s", minutes_before=300, every_occurrence=True)
+    assert "passed" in said
+
+
+async def test_a_reminder_of_a_missing_event_or_without_google(call, google, store, caplog):
+    assert "no such event" in await not_reminded(call, store, minutes_before=30)
+    add(google, "e")
+    google._fail_on, google._error = "get", TimeoutError(HOME)
+    said = await not_reminded(call, store, minutes_before=30)
+    assert "Nothing was saved" in said and HOME not in said + caplog.text
+
+
+async def test_no_reminder_shows_a_calendar_or_event_id(call, google):
+    add_series(google)
+    shown = await remind(call, "s", minutes_before=30, every_occurrence=True)
+    text = json.dumps(shown) + (await call("list_schedules")).content
+    assert HOME not in text and "s_2027" not in text and "next_at" not in text
+
+
+async def test_the_time_of_a_reminder_can_be_changed(call, google, store):
+    add(google, "e")
+    id = (await remind(call, minutes_before=30))["id"]
+    outcome = await call("change_schedule", id=id, minutes_before=60, title="Teeth")
+    assert not outcome.is_error and f"{DAY} 13:00" in outcome.content
+    outcome = await call("change_schedule", id=id, days_before=0, at="12:00")
+    assert not outcome.is_error, outcome.content
+    [saved] = await reminders(store)
+    assert (saved.title, saved.event.minutes_before, saved.event.days_before) == ("Teeth", None, 0)
+    assert saved.event.remind_at == warsaw("01-04 12:00")
+    for fields, why in (
+        ({"next_at": f"{DAY}T12:00"}, "follows its event"),
+        ({"repeat": {"every": "day", "at": "08:00"}}, "follows its event"),
+        ({"text": "Hello"}, "text"),
+        ({"minutes_before": 300}, "already passed"),
+        ({"days_before": 0, "at": "18:00"}, "after the event starts"),
+    ):
+        assert why in await error(call("change_schedule", id=id, **fields))
+    assert await reminders(store) == [saved]
+
+
+async def test_a_reminder_already_sent_is_sent_again_at_a_new_time(call, google, store):
+    add(google, "e")
+    await remind(call, minutes_before=30)
+    [saved] = await reminders(store)
+    sent = replace(saved.event, announced={"event": saved.event.starts_at})
+    await store.move_schedule(saved.id, saved.next_at, saved.next_at, event=sent, read=saved.event)
+    [shown] = json.loads((await call("list_schedules")).content)
+    assert shown["already_sent"]
+    outcome = await call("change_schedule", id=saved.id, minutes_before=10)
+    assert not outcome.is_error and "already_sent" not in outcome.content
+    [changed] = await reminders(store)
+    assert changed.event.announced == {}
+
+
+async def test_the_time_for_every_occurrence_can_be_changed(call, google, store):
+    add_series(google)
+    id = (await remind(call, "s", minutes_before=30, every_occurrence=True))["id"]
+    outcome = await call("change_schedule", id=id, minutes_before=300)
+    assert not outcome.is_error and f"{NEXT} 09:00" in outcome.content
+
+
+async def test_a_change_that_a_tick_overtakes_is_made_again(call, google, store, monkeypatch):
+    add(google, "e")
+    id = (await remind(call, minutes_before=30))["id"]
+    move, calls = store.move_schedule, []
+
+    async def overtaken(*args: Any, **options: Any) -> bool:
+        calls.append(args)
+        if len(calls) == 1:
+            await store.update_schedule(id, next_at=NOW + timedelta(minutes=9))
+        return await move(*args, **options)
+
+    monkeypatch.setattr(store, "move_schedule", overtaken)
+    assert not (await call("change_schedule", id=id, minutes_before=60)).is_error
+    [saved] = await reminders(store)
+    assert len(calls) == 2 and saved.event.minutes_before == 60
+
+
+async def test_event_times_are_only_for_event_reminders(call, store):
+    await call("create_reminder", title="Bins", text="Bins", next_at=f"{NEXT}T09:00")
+    [saved] = await reminders(store)
+    said = await error(call("change_schedule", id=saved.id, minutes_before=5))
+    assert "event reminder" in said
+
+
+async def test_a_snoozed_reminder_is_listed_with_its_own_time(call, google, store):
+    add(google, "e")
+    await remind(call, minutes_before=30)
+    [saved] = await reminders(store)
+    copy = replace(
+        saved,
+        id="snooze-1",
+        next_at=warsaw("01-04 13:45"),
+        event=replace(saved.event, snooze_of=saved.id),
+    )
+    await store.save_schedule(copy)
+    listed = json.loads((await call("list_schedules")).content)
+    [shown] = [each for each in listed if each["id"] == "snooze-1"]
+    assert shown["snoozed"] and shown["remind_at"] == f"{DAY} 13:45"
+    assert "cancel" in await error(call("change_schedule", id="snooze-1", minutes_before=5))

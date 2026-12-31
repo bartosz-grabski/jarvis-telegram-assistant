@@ -1,17 +1,23 @@
 import logging
 import threading
 from dataclasses import replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
 from googleapiclient.errors import HttpError
 
-from assistant.calendars import CalendarClosed, CalendarError, Calendars, TryAgain
+from assistant.calendars import (
+    CalendarClosed,
+    CalendarError,
+    Calendars,
+    TryAgain,
+    may_answer_later,
+)
 from assistant.config import Limits
-from assistant.events import Event, from_google, version
-from assistant.models import PendingEvent
+from assistant.events import Event, from_google, original_start, version
+from assistant.models import EventLink, PendingEvent
 from tests.fakes import WARSAW, FakeCalendar, http_error
 
 HOME, WORK = "home@example.com", "work@example.com"
@@ -977,3 +983,168 @@ def test_the_fake_finds_an_event_only_in_its_own_calendar(google, name, id):
     assert google.writes == []
     listed = google.list(calendarId=WORK).execute()["items"]
     assert listed == []
+
+
+# Looking at the events that reminders are about
+
+
+def link(id: str = "", **fields: Any) -> EventLink:
+    """To one event, or to every occurrence of a daily series from 4 January at 14:00."""
+    if not id:
+        fields = {"every": True} | fields
+    if not id or id.startswith("s_"):
+        start = datetime(2027, 1, 4, 14, tzinfo=WARSAW).isoformat()
+        fields = {"series_id": "s", "series_start": start, "series_zone": "Europe/Warsaw"} | fields
+    return EventLink(HOME, id, **({"minutes_before": 30} | fields))
+
+
+def daily(google: FakeCalendar, rule: str = "FREQ=DAILY", id: str = "s", hour: int = 14) -> None:
+    google.add(HOME, id, "2027-01-04", "2027-01-05", recurrence=[f"RRULE:{rule}"])
+    for name, at in (("start", hour), ("end", hour + 1)):
+        start = datetime(2027, 1, 4, at, tzinfo=WARSAW).isoformat()
+        google.events_by_id[id][name] = {"dateTime": start, "timeZone": "Europe/Warsaw"}
+
+
+LOOK_AT = datetime(2027, 1, 4, 9, tzinfo=WARSAW)
+FOURTH, FIFTH = "s_20270104T130000Z", "s_20270105T130000Z"
+FIFTH_AT = datetime(2027, 1, 5, 14, tzinfo=WARSAW).isoformat()
+
+
+async def test_a_look_at_one_event(calendars, google):
+    add(google, "e", "14:00", "15:00")
+    looked = await calendars.look(link("e"), LOOK_AT)
+    assert ([e.id for e in looked.events], looked.series) == (["e"], [])
+    del google.events_by_id["e"]
+    assert (await calendars.look(link("e"), LOOK_AT)).events == []
+
+
+async def test_a_look_finds_an_event_whose_series_moved_by_an_hour(calendars, google):
+    daily(google, hour=15)
+    google.old[FIFTH] = {
+        "id": FIFTH,
+        "recurringEventId": "s",
+        "status": "cancelled",
+        "originalStartTime": {"dateTime": FIFTH_AT},
+    }
+    assert await calendars.find(HOME, FIFTH) is None
+    looked = await calendars.look(link(FIFTH, original_start=FIFTH_AT), LOOK_AT)
+    assert [e.id for e in looked.events] == ["s_20270105T140000Z"]
+    assert [e.id for e in looked.series] == ["s"]
+
+
+async def test_a_look_finds_nothing_if_the_event_or_its_series_is_gone(calendars, google):
+    daily(google)
+    google.cancel(FIFTH)
+    looked = await calendars.look(link(FIFTH, original_start=FIFTH_AT), LOOK_AT)
+    assert looked.events == [] and len(looked.series) == 1
+    del google.events_by_id["s"]
+    looked = await calendars.look(link(FIFTH, original_start=FIFTH_AT), LOOK_AT)
+    assert (looked.events, looked.series) == ([], [])
+
+
+async def test_a_look_finds_an_event_by_its_planned_start_if_not_by_its_id(calendars, google):
+    """Google promises the filter, but not how it makes the IDs."""
+    daily(google)
+    occurrences = google._occurrences
+
+    def renamed(id: str) -> list[dict]:
+        return [e | {"id": f"x{e['id']}"} for e in occurrences(id)]
+
+    google._occurrences = renamed
+    looked = await calendars.look(link(FIFTH, original_start=FIFTH_AT), LOOK_AT)
+    assert [e.id for e in looked.events] == [f"x{FIFTH}"]
+
+
+async def test_a_look_at_every_event_reaches_the_first_one_to_remind_of(calendars, google):
+    daily(google)
+    looked = await calendars.look(link(), LOOK_AT)
+    assert FOURTH in [e.id for e in looked.events] and len(looked.events) < 15
+    ahead = link(minutes_before=None, days_before=40, at=time(9))
+    looked = await calendars.look(ahead, LOOK_AT)
+    assert looked.events[-1].start.date() >= date(2027, 2, 14)
+
+
+@pytest.mark.parametrize("rule", ["FREQ=MONTHLY", "FREQ=YEARLY", "FREQ=MONTHLY;COUNT=2"])
+async def test_a_look_reaches_an_event_far_ahead(calendars, google, rule):
+    daily(google, rule)
+    looked = await calendars.look(link(), datetime(2027, 1, 5, 9, tzinfo=WARSAW))
+    assert looked.events
+
+
+async def test_a_look_at_every_event_includes_those_since_the_last_one(calendars, google):
+    daily(google)
+    later = datetime(2027, 1, 7, 9, tzinfo=WARSAW)
+    ids = [e.id for e in (await calendars.look(link(looked_at=LOOK_AT), later)).events]
+    assert {FOURTH, FIFTH} <= set(ids)
+    assert FOURTH not in [e.id for e in (await calendars.look(link(), later)).events]
+
+
+async def test_a_look_finds_an_announced_event_moved_far_away(calendars, google):
+    daily(google)
+    google.moved[FOURTH] = google._find(FOURTH) | {
+        "start": {"dateTime": "2027-03-01T14:00:00+01:00"},
+        "end": {"dateTime": "2027-03-01T15:00:00+01:00"},
+    }
+    announced = {"2027-01-04T14:00:00": LOOK_AT}
+    looked = await calendars.look(link(announced=announced), LOOK_AT)
+    assert FOURTH in [e.id for e in looked.events]
+
+
+async def test_a_look_covers_a_series_that_was_split_off(calendars, google):
+    daily(google, "FREQ=DAILY;UNTIL=20270105T125959Z")
+    daily(google, "FREQ=DAILY", "n", 16)
+    looked = await calendars.look(link(split_off={"n": "2027-01-05T14:00:00"}), LOOK_AT)
+    assert {e.series_id for e in looked.events} == {"s", "n"}
+    assert [e.id for e in looked.series] == ["s", "n"]
+
+
+async def test_a_look_at_a_series_that_no_longer_repeats(calendars, google):
+    daily(google)
+    del google.events_by_id["s"]["recurrence"]
+    [event] = (await calendars.look(link(), LOOK_AT)).events
+    assert (event.series_id, event.rule) == ("s", ())
+    assert original_start(event) == datetime(2027, 1, 4, 14, tzinfo=WARSAW)
+
+
+@pytest.mark.parametrize("name", ["get", "instances"])
+@pytest.mark.parametrize("error", [http_error(500), TimeoutError()])
+async def test_a_look_raises_if_anything_was_not_read(make, google, name, error):
+    daily(google)
+    google._fail_on, google._error = name, error
+    with pytest.raises(type(error)):
+        await make(HOME).look(link(), LOOK_AT)
+
+
+async def test_a_look_at_a_closed_calendar(calendars, google):
+    daily(google)
+    google.calendar_error[HOME] = 403
+    for id in (link(), link(FIFTH, original_start=FIFTH_AT), link("e")):
+        with pytest.raises(CalendarClosed):
+            await calendars.look(id, LOOK_AT)
+    with pytest.raises(CalendarClosed):
+        await calendars.look(replace(link(), calendar_id="other"), LOOK_AT)
+
+
+async def test_a_look_raises_if_the_list_may_be_incomplete(calendars, google, monkeypatch):
+    daily(google)
+    monkeypatch.setattr("assistant.calendars.LOOK_LIMIT", 3)
+    with pytest.raises(CalendarError, match="all events"):
+        await calendars.look(link(), LOOK_AT)
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (http_error(403, "rateLimitExceeded"), True),
+        (http_error(403, "quotaExceeded"), True),
+        (http_error(429), True),
+        (http_error(503), True),
+        (TimeoutError(), True),
+        (ConnectionResetError(), True),
+        (http_error(403), False),
+        (http_error(400), False),
+        (ValueError(), False),
+    ],
+)
+def test_which_errors_are_temporary(error, expected):
+    assert may_answer_later(error) is expected

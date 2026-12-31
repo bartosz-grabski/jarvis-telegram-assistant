@@ -9,6 +9,7 @@ import hashlib
 import logging
 import re
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 from uuid import uuid4
@@ -16,14 +17,17 @@ from zoneinfo import ZoneInfo
 
 from googleapiclient.errors import HttpError
 
+from assistant import drive
 from assistant.config import Limits
 from assistant.drive import call_google
+from assistant.event_reminders import expected_at, first_to_wait_for, remind_at
 from assistant.events import (
     Event,
     count_of,
     days_of,
     end_before,
     from_google,
+    has_end,
     has_values,
     midnight,
     original_start,
@@ -34,7 +38,7 @@ from assistant.events import (
     why_read_only,
     without_ids,
 )
-from assistant.models import PendingEvent
+from assistant.models import EventLink, PendingEvent
 from assistant.series import (
     BY_PLAN,
     GUESTS_SPLIT,
@@ -54,6 +58,11 @@ TAKEN = 409  # an event with this ID exists, or did before it was deleted
 CHANGED = 412  # the event isn't the version that If-Match names
 ADDRESS = re.compile(r"\S@\S")
 DEFAULT_LIMITS = Limits()
+# For reminders: the most events of one list, and how far back and ahead it goes, in days.
+LOOK_LIMIT = 1000
+LOOK_BACK = 366
+LOOK_AHEAD = 8  # doubled until an event is found
+LOOK_FAR_AHEAD = 3700  # 29 February can be 8 years away
 NOT_SET_UP = 'The calendar isn\'t set up yet. See "Google Calendar" in docs/features.md.'
 SERVICE_OFF = "The Google Calendar service isn't switched on in the bot's project."
 
@@ -73,6 +82,9 @@ type SavedPart = Saved | Literal["both", "maybe_both", "old_gone"]
 type Seen = tuple[Saved, Event | None] | None
 # Is given whether an earlier write may have been saved, and then changed by someone else.
 type Look = Callable[[bool], Awaitable[Seen]]
+# Makes the reminders of a series carry on with a new one. Is given the first event of the new one
+# as it is in the old series, that series before the split, and the new one's ID.
+type Follow = Callable[[Calendars, Event, Event, str], Awaitable[None]]
 
 
 class CalendarError(Exception):
@@ -87,6 +99,14 @@ class TryAgain(CalendarError):
     """A temporary failure. Nothing was sent, so the same request can work later."""
 
 
+@dataclass(frozen=True)
+class Linked:
+    """What a reminder is about, as `after_look` needs it. The series are those that are there."""
+
+    events: list[Event]
+    series: list[Event]
+
+
 class Calendars:
     def __init__(
         self,
@@ -97,8 +117,13 @@ class Calendars:
         zone: ZoneInfo,
         limits: Limits = DEFAULT_LIMITS,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        *,
+        follow: Follow | None = None,
     ) -> None:
-        """`address` is the bot's own, which the calendars are shared with."""
+        """`address` is the bot's own, which the calendars are shared with.
+
+        `follow` runs before a new series is made to split one. If it fails, nothing is split.
+        """
         self._service = service
         self._ids = tuple(ids)
         self._address = address
@@ -106,6 +131,7 @@ class Calendars:
         self._zone = zone
         self._limits = limits
         self._sleep = sleep
+        self._follow = follow
 
     @property
     def ids(self) -> tuple[str, ...]:
@@ -172,17 +198,20 @@ class Calendars:
         since: datetime | None,
         cancelled: bool = False,
         before: datetime | None = None,
+        planned: datetime | date | None = None,
+        limit: int = 0,
     ) -> tuple[list[Event], bool]:
         """Those that end after `since` and start before `before`, in order of start.
 
-        Also says whether some were left out.
+        With `planned`, only the one with that original start. Also says whether some were left out.
 
-        At most `calendar_events` of them, because a series may have no end. Google promises no
-        order, so those left out aren't always the last. A deleted series gives an empty list.
+        At most `limit` or `calendar_events` of them, because a series may have no end. Google
+        promises no order, so those left out aren't always the last. A deleted series gives an
+        empty list.
         """
         id = self.require(series.calendar_id)
-        limit = self._limits.calendar_events
-        limits = {"timeMin": since, "timeMax": before}
+        limit = limit or self._limits.calendar_events
+        limits = {"timeMin": since, "timeMax": before, "originalStart": planned}
         found: list[Event] = []
         token = None
         while len(found) <= limit:
@@ -203,6 +232,69 @@ class Calendars:
             if not token:
                 break
         return sorted(found, key=self._order)[:limit], len(found) > limit
+
+    async def look(self, link: EventLink, now: datetime) -> Linked:
+        """Everything that `after_look` must know about the events of a reminder.
+
+        An event that isn't in it is gone, so this raises if anything couldn't be read.
+        """
+        id = self.require(link.calendar_id)
+        if not link.series_id:
+            event = await self.find(id, link.event_id)
+            return Linked([event] if event else [], [])
+        ids = dict.fromkeys([link.series_id, *link.split_off])
+        found = await asyncio.gather(*(self.find(id, each) for each in ids))
+        series = {each.id: each for each in found if each}
+        events: list[Event] = []
+        if link.every:
+            for part in series.values():
+                events += await self._coming(link, part, now)
+        for series_id, planned in expected_at(link, list(series.values()), self._zone):
+            if not any(e.series_id == series_id and _was_planned(e, planned) for e in events):
+                events += await self._planned_for(series[series_id], planned)
+        return Linked(events, list(series.values()))
+
+    async def _coming(self, link: EventLink, series: Event, now: datetime) -> list[Event]:
+        """Those since the last look, up to at least the first whose reminder is still to come."""
+        if not series.rule:
+            return [_alone(series)]
+        since = max(link.looked_at or now, now - timedelta(days=LOOK_BACK))
+        ahead = max(first_to_wait_for(link, now), self._order(series), link.starts_at or now)
+
+        async def until(before: datetime | None) -> list[Event]:
+            events, cut_off = await self.occurrences(series, since, before=before, limit=LOOK_LIMIT)
+            if cut_off:
+                raise CalendarError("I couldn't read all events of this series.")
+            return events
+
+        days = LOOK_AHEAD
+        while True:
+            events = await until(ahead + timedelta(days=days))
+            if days > LOOK_FAR_AHEAD or any(remind_at(link, e, self._zone) > now for e in events):
+                return events
+            if has_end(series.rule):
+                return await until(None)
+            days *= 2
+
+    async def _planned_for(self, series: Event, planned: datetime | date) -> list[Event]:
+        """The one with this original start, wherever it is now. Empty only if it is gone.
+
+        Google doesn't promise how it makes the IDs, so one that isn't found by that is looked for
+        by its original start. Both must fail before it counts as gone.
+        """
+        if not series.rule:
+            return [each for each in [_alone(series)] if _was_planned(each, planned)]
+        stamp = f"{planned:%Y%m%d}"
+        if isinstance(planned, datetime):
+            stamp = f"{planned.astimezone(UTC):%Y%m%dT%H%M%SZ}"
+        event = await self.find(series.calendar_id, f"{series.id}_{stamp}")
+        if event and _was_planned(event, planned):
+            return [event]
+        listed, cut_off = await self.occurrences(series, None, planned=planned)
+        found = [each for each in listed if _was_planned(each, planned)]
+        if cut_off and not found:
+            raise CalendarError("I couldn't read all events of this series.")
+        return found
 
     async def at_risk(self, series: Event, since: datetime | None) -> tuple[list[Event], bool]:
         """Occurrences cancelled or changed one by one, and whether there may be more.
@@ -289,18 +381,26 @@ class Calendars:
     # shows what happened.
 
     async def create(
-        self, key: str, body: dict, calendar_id: str = ""
+        self,
+        key: str,
+        body: dict,
+        calendar_id: str = "",
+        before: Callable[[str], Awaitable[None]] | None = None,
     ) -> tuple[Saved, Event | None]:
         """In the first calendar, unless another is given.
 
-        A `key` makes a second event only if its first was deleted.
+        A `key` makes a second event only if its first was deleted. `before` is given each ID before
+        it is used.
         """
         if not self._ids:
             raise CalendarClosed(NOT_SET_UP)
         id = self.require(calendar_id or self._ids[0])
-        saved, event = await self._insert(id, _id_for(key), body)
-        if saved == "changed_since":  # Google never gives a deleted event's ID to a new one.
-            return await self._insert(id, uuid4().hex, body)
+        for event_id in (_id_for(key), uuid4().hex):
+            if before:
+                await before(event_id)
+            saved, event = await self._insert(id, event_id, body)
+            if saved != "changed_since":  # Google never gives a deleted event's ID to a new one.
+                break
         return saved, event
 
     async def patch(
@@ -360,7 +460,11 @@ class Calendars:
         """
         if scope == "all":
             return await self.patch(series, body, tell)
-        saved, new = await self.create(key, body, series.calendar_id)
+
+        async def follow(new_id: str) -> None:
+            await self._carry_reminders_over(event, series, new_id)
+
+        saved, new = await self.create(key, body, series.calendar_id, follow)
         if new is None:
             return "unknown", None  # The old series must stay, or events could be lost.
         # From here on something is saved, so nothing may be raised.
@@ -377,6 +481,18 @@ class Calendars:
                 return "maybe_both", None
             return ("old_gone" if gone else "both"), None
         return ("maybe_both", None) if ended == "unknown" else (saved, new)
+
+    async def _carry_reminders_over(self, first: Event, series: Event, new_id: str) -> None:
+        """Before the new series exists, so that no reminder can miss it."""
+        if self._follow is None:
+            return
+        try:
+            await self._follow(self, first, series, new_id)
+        except Exception as error:
+            logger.warning("Reminders were not carried over: %s", type(error).__name__)
+            raise TryAgain(
+                "I couldn't make the reminders carry on with the new series. Nothing was changed."
+            ) from None
 
     async def delete_scope(self, event: Event, series: Event, scope: Scope, tell: bool) -> Saved:
         """Delete all events, or end the series before `event`."""
@@ -743,6 +859,23 @@ def _if_unchanged(event: Event, request: Any) -> Any:
 
 def _has_reason(error: HttpError, reasons: Sequence[bytes]) -> bool:
     return any(reason in error.content for reason in reasons)
+
+
+def may_answer_later(error: Exception) -> bool:
+    """Whether Google Calendar may answer later. Too many requests are a 403 here."""
+    if isinstance(error, HttpError) and _has_reason(error, TOO_FAST + USED_UP):
+        return True
+    return drive.is_temporary(error)
+
+
+def _was_planned(event: Event, planned: datetime | date) -> bool:
+    start = original_start(event)
+    return isinstance(start, datetime) == isinstance(planned, datetime) and start == planned
+
+
+def _alone(series: Event) -> Event:
+    """A series that no longer repeats, as its only occurrence."""
+    return replace(series, series_id=series.id, original_start=series.start.isoformat())
 
 
 def _is_busy(error: HttpError) -> bool:

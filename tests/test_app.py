@@ -16,7 +16,7 @@ from assistant.config import Limits, Settings
 from assistant.creator import HeadersNotSaved, SignInNeeded
 from assistant.drive import DriveFile, Folder
 from assistant.events import version
-from assistant.models import CellChange, PendingEvent, PendingFile, Prompt, Schedule
+from assistant.models import CellChange, EventLink, PendingEvent, PendingFile, Prompt, Schedule
 from assistant.queue import Queue, decode
 from assistant.schedules import Schedules
 from assistant.sheets import Sheets
@@ -136,7 +136,10 @@ class World:
         self.calendars = Calendars(
             self.google, ["c1"], "bot@example.com", 15, WARSAW, sleep=no_wait
         )
-        self.schedules = Schedules(self.store, self.sheets, self.telegram, self.clock, zone=WARSAW)
+        self.schedules = Schedules(
+            self.store, self.sheets, self.telegram, self.clock, zone=WARSAW,
+            calendars=self.calendars,
+        )  # fmt: skip
         self.updates = count(1)
         app = create_app(
             settings,
@@ -752,6 +755,39 @@ async def test_an_event_button_is_unfinished_only_while_it_runs(world, monkeypat
     await world.tap("delete:e")
     assert [c.id for c in during] == ["e"]
     assert await world.store.unfinished_claims(world.clock(), 0) == []
+
+
+async def test_snooze_of_an_event_that_telegram_delivers_twice(world):
+    world.google.add("c1", "e", "2026-12-25T12:00:00Z", "2026-12-25T13:00:00Z", summary="Dentist")
+    link = EventLink("c1", "e", minutes_before=180)
+    schedule = Schedule("r", "Dentist", "event_reminder", NOW, event=link)
+    await world.store.save_schedule(schedule)
+    assert (await world.http.post("/tick", headers=token())).status_code == 200
+    data = world.telegram.button("Snooze")
+    world.google.errors = [TimeoutError("c1")]  # The known start will do.
+    await asyncio.gather(world.tap(data), world.tap(data))
+    await world.tap(data)
+    assert world.telegram.texts == [
+        "Reminder: Dentist at 13:00",
+        "I'll remind you on 2026-12-25 11:00.",
+    ]
+    assert world.telegram.answered.count("") == 1
+    assert len(await world.store.schedules()) == 2
+
+
+async def test_snooze_of_a_started_event_can_be_tried_again_if_it_was_not_read(world):
+    world.google.add("c1", "e", "2026-12-25T10:00:00Z", "2026-12-25T13:00:00Z", summary="Dentist")
+    link = EventLink("c1", "e", minutes_before=60)
+    await world.store.save_schedule(Schedule("r", "Dentist", "event_reminder", NOW, event=link))
+    await world.schedules.tick()
+    data = world.telegram.button("Snooze")
+    world.clock.now = NOW + timedelta(minutes=61)
+    world.google.errors = [TimeoutError("c1")]
+    await world.tap(data)
+    assert "Tap the button to try again" in world.telegram.texts[-1]
+    assert world.telegram.cleared == []
+    await world.tap(data)
+    assert "has already started" in world.telegram.texts[-1]
 
 
 async def test_stop_sets_flag(world):

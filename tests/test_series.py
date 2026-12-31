@@ -10,7 +10,7 @@ import pytest
 
 from assistant.calendars import Calendars, TryAgain, unconfirmed
 from assistant.config import Limits
-from assistant.events import from_google
+from assistant.events import Event, from_google
 from assistant.models import PendingEvent
 from assistant.series import change_body
 from assistant.store import MemoryStore
@@ -36,8 +36,16 @@ class World:
 
         self.google, self.telegram, self.store = FakeCalendar(), FakeTelegram(), MemoryStore()
         self.google.names[HOME] = "Home"
+        self.followed: list[tuple[str, str, str, int]] = []
+        self.follow_error: Exception | None = None
+
+        async def follow(_: Calendars, first: Event, series: Event, new_id: str) -> None:
+            self.followed.append((first.id, series.id, new_id, len(self.google.writes)))
+            if self.follow_error:
+                raise self.follow_error
+
         self.calendars = Calendars(
-            self.google, [WORK, HOME], BOT, 15, WARSAW, Limits(**limits), no_wait
+            self.google, [WORK, HOME], BOT, 15, WARSAW, Limits(**limits), no_wait, follow=follow
         )
         self._registry = build_registry()
 
@@ -566,6 +574,47 @@ async def test_a_stop_during_a_split_is_recorded(world):
         await task
     [action] = await world.actions()
     assert "may have been saved" in action and "both" in action and "2027-01-18" in action
+
+
+# Reminders that must carry on with the new series
+
+
+@pytest.mark.parametrize("tapped", [False, True])
+async def test_reminders_are_carried_over_before_anything_is_written(world, tapped):
+    world.add(**({"hangoutLink": "x"} if tapped else {}))
+    if tapped:
+        await world.ask("change_event", THIRD, "following", title="Course")
+        await world.tap()
+    else:
+        await world.change(THIRD, "following", title="Course")
+    assert world.followed == [(THIRD, "s", world.new()["id"], 0)]
+
+
+@pytest.mark.parametrize("tapped", [False, True])
+async def test_nothing_is_split_if_the_reminders_cannot_be_carried_over(world, tapped, caplog):
+    world.add(**({"hangoutLink": "x"} if tapped else {}))
+    world.follow_error = ConnectionError(HOME)
+    if tapped:
+        await world.ask("change_event", THIRD, "following", title="Course")
+        with pytest.raises(TryAgain) as error:  # So the button works again.
+            await world.tap()
+        said = str(error.value)
+    else:
+        outcome = await world.call("change_event", THIRD, "following", title="Course")
+        said = outcome.content
+        assert outcome.is_error
+    assert "reminders" in said and "Nothing was changed" in said and HOME not in said + caplog.text
+    assert world.google.writes == [] and len(world.starts()) == 4
+
+
+async def test_only_a_split_that_makes_a_new_series_carries_reminders_over(world):
+    world.add()
+    await world.change(SECOND, "all", title="Course")
+    world.google.writes.clear()
+    world.series()["s"]["hangoutLink"] = "x"
+    await world.ask("delete_event", "s_20270118T130000Z", "following")
+    await world.tap()
+    assert world.google.writes == [("patch", "none")] and world.followed == []
 
 
 # Deleting

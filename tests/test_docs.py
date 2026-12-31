@@ -34,6 +34,7 @@ TOOL_SECTIONS = {
     "list_events": "Google Calendar",
     "read_event": "Google Calendar",
     "create_event": "Google Calendar",
+    "create_event_reminder": "Google Calendar",
     "change_event": "Google Calendar",
     "delete_event": "Google Calendar",
     "remember": "Remembered facts",

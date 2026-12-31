@@ -1,0 +1,840 @@
+"""Event reminders over several ticks, with their buttons, on a fake Google Calendar."""
+
+import asyncio
+import logging
+import selectors
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import UTC, datetime, time, timedelta
+from typing import Any
+
+import pytest
+
+from assistant.calendars import CalendarClosed, Calendars
+from assistant.event_links import Followers
+from assistant.event_reminders import after_look, skip_passed
+from assistant.events import from_google
+from assistant.models import EventLink, Schedule
+from assistant.schedules import HANDLED, NotSaved, Schedules
+from assistant.store import MemoryStore
+from assistant.telegram import TelegramError
+from tests.fakes import WARSAW, FakeCalendar, FakeTelegram, http_error
+
+HOME = "home-id@example.com"
+UNCHECKED = "I couldn't check whether the time is still right."
+BUTTONS = ["Done", "Snooze"]
+
+
+def at(text: str) -> datetime:
+    """Local time, for example "01-04 14:00"."""
+    return datetime.fromisoformat(f"2027-{text}").replace(tzinfo=WARSAW)
+
+
+def google_times(start: str, end: str) -> dict[str, dict]:
+    return {
+        name: {"dateTime": at(time).isoformat(), "timeZone": "Europe/Warsaw"}
+        for name, time in (("start", start), ("end", end))
+    }
+
+
+class Clock:
+    now = at("01-04 09:00")
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+class World:
+    def __init__(self) -> None:
+        async def no_wait(_: float) -> None:
+            pass
+
+        self.google, self.telegram, self.store = FakeCalendar(), FakeTelegram(), MemoryStore()
+        self.clock = Clock()
+        self.waited: list[float] = []
+        self.while_waiting: Callable[[], Any] = lambda: None
+
+        async def wait(seconds: float) -> None:
+            self.waited.append(seconds)
+            self.while_waiting()
+
+        self.calendars = Calendars(
+            self.google, [HOME], "bot@example.com", 15, WARSAW, sleep=no_wait,
+            follow=Followers(self.store, WARSAW, self.clock, wait),
+        )  # fmt: skip
+        self.schedules = Schedules(
+            self.store, None, self.telegram, self.clock, zone=WARSAW, calendars=self.calendars
+        )
+
+    # The calendar
+
+    def dentist(self, start: str = "01-04 14:00", end: str = "01-04 15:00") -> None:
+        self.google.add(
+            HOME, "e", "2027-01-04", "2027-01-05", summary="Dentist", location="Main St"
+        )
+        self.google.events_by_id["e"] |= google_times(start, end)
+
+    def yoga(self, rule: str = "FREQ=DAILY;COUNT=4") -> None:
+        """At 14:00 from 4 January on."""
+        recurrence = [f"RRULE:{rule}"]
+        self.google.add(
+            HOME, "s", "2027-01-04", "2027-01-05", summary="Yoga", recurrence=recurrence
+        )
+        self.google.events_by_id["s"] |= google_times("01-04 14:00", "01-04 15:00")
+
+    def move(self, id: str, start: str, end: str) -> None:
+        """An event, a whole series, or one occurrence by hand."""
+        if id in self.google.events_by_id:
+            event = self.google.events_by_id[id] | google_times(start, end)
+            self.google._change_series(id, event)
+        else:
+            self.google.moved[id] = self.google._find(id) | google_times(start, end)
+
+    # Reminders
+
+    async def remind(
+        self, id: str = "e", every: bool = False, minutes: int = 30, **times: Any
+    ) -> Schedule:
+        times = times or {"minutes_before": minutes}
+        link = EventLink(HOME, "" if every else id, every=every, **times)
+        event = from_google(HOME, self.google._find(id))
+        events, series = [event], []
+        if event.series_id or event.rule:
+            whole = from_google(HOME, self.google._find(event.series_id or event.id))
+            link = replace(
+                link,
+                series_id=whole.id,
+                series_start=whole.start.isoformat(),
+                series_zone=whole.zone,
+                original_start=event.original_start,
+            )
+            series = [whole]
+        if every:
+            events = [from_google(HOME, e) for e in self.google._occurrences(series[0].id)]
+            link = skip_passed(link, events, self.clock.now, WARSAW, series)
+        step = after_look(link, events, self.clock.now, WARSAW, series)
+        assert step.link and step.next_look and not step.texts
+        schedule = Schedule(
+            f"r-{id}", event.title, "event_reminder", step.next_look, event=step.link
+        )
+        await self.store.save_schedule(schedule)
+        return schedule
+
+    async def tick(self, time: str) -> list[str]:
+        """What was sent at that time."""
+        self.clock.now = at(time)
+        before = len(self.telegram.sent)
+        await self.schedules.tick()
+        return self.telegram.texts[before:]
+
+    async def until(self, time: str, minutes: int = 1) -> list[tuple[str, str]]:
+        """Ticks up to and including that time. When something was sent, and what."""
+        sent = []
+        while self.clock.now < at(time):
+            later = self.clock.now.astimezone(UTC) + timedelta(minutes=minutes)
+            self.clock.now = later.astimezone(WARSAW)
+            now = f"{self.clock.now:%m-%d %H:%M}"
+            sent += [(now, text) for text in await self.tick(now)]
+        return sent
+
+    async def snooze(self) -> str:
+        return await self.schedules.snooze(self.notice())
+
+    def notice(self) -> str:
+        return self.telegram.button("Snooze").partition(":")[2]
+
+    async def saved(self) -> list[str]:
+        return [s.id for s in await self.store.schedules()]
+
+
+@pytest.fixture
+def world():
+    return World()
+
+
+# The tick
+
+
+async def test_it_is_sent_at_its_time_with_buttons_and_a_note_for_claude(world):
+    world.dentist()
+    await world.remind()
+    assert await world.until("01-04 13:40") == [
+        ("01-04 13:30", "Reminder: Dentist at 14:00, Main St")
+    ]
+    [(_, buttons)] = world.telegram.sent
+    assert [label for label, _ in buttons] == BUTTONS
+    assert "Reminder: Dentist at 14:00, Main St" in await world.store.take_note()
+    # It is watched until the event has started, and then ends without a word.
+    assert await world.saved() == ["r-e"]
+    assert await world.until("01-04 14:10") == [] and await world.saved() == []
+
+
+async def test_it_looks_about_every_five_minutes_and_once_more_when_it_is_due(world):
+    world.dentist()
+    await world.remind()
+    world.clock.now = at("01-04 13:12")
+    await world.tick("01-04 13:12")
+    world.google.calls.clear()
+    await world.until("01-04 13:30")
+    assert len(world.google.calls) == 4  # at 13:17, 13:22, 13:27 and 13:30
+
+
+async def test_done_only_confirms(world):
+    world.dentist()
+    await world.remind()
+    await world.tick("01-04 13:30")
+    done = world.telegram.button("Done").partition(":")[2]
+    assert await world.schedules.done(done, world.clock.now) == "Done."
+    assert await world.schedules.done(done, world.clock.now) == HANDLED
+    assert await world.saved() == ["r-e"]
+
+
+async def test_it_follows_an_event_that_moves(world):
+    world.dentist()
+    await world.remind()
+    await world.until("01-04 13:00", 5)
+    world.move("e", "01-04 16:00", "01-04 17:00")
+    assert await world.until("01-04 15:35") == [
+        ("01-04 15:30", "Reminder: Dentist at 16:00, Main St")
+    ]
+    world.move("e", "01-04 15:50", "01-04 17:00")
+    assert await world.until("01-04 16:00") == [
+        ("01-04 15:40", "Reminder: Dentist at 15:50, Main St")
+    ]
+
+
+async def test_a_cancelled_event_is_said_once(world):
+    world.dentist()
+    await world.remind()
+    del world.google.events_by_id["e"]
+    [(_, text)] = await world.until("01-04 14:30")
+    assert "can't find Dentist at 14:00" in text and "removed its reminder" in text
+    assert world.telegram.sent[0][1] == [] and await world.saved() == []
+
+
+async def test_one_event_of_a_series_that_moves_is_found_again(world):
+    world.yoga()
+    await world.remind("s_20270105T130000Z")
+    world.move("s", "01-04 15:00", "01-04 16:00")
+    assert await world.until("01-05 14:45", 5) == [("01-05 14:30", "Reminder: Yoga at 15:00")]
+
+
+async def test_one_event_that_a_moved_series_no_longer_has_is_said_to_be_gone(world):
+    world.yoga()
+    await world.remind("s_20270107T130000Z")
+    world.move("s", "01-04 15:00", "01-04 16:00")
+    world.google.events_by_id["s"]["recurrence"] = ["RRULE:FREQ=DAILY;COUNT=2"]
+    [(_, text)] = await world.until("01-05 12:00", 5)
+    assert "can't find Yoga" in text and await world.saved() == []
+
+
+async def test_every_occurrence_until_a_last_message(world):
+    world.yoga("FREQ=DAILY;COUNT=2")
+    await world.remind("s", every=True)
+    sent = await world.until("01-05 14:30", 5)
+    assert [when for when, _ in sent] == ["01-04 13:30", "01-05 13:30", "01-05 14:00"]
+    assert sent[1][1] == "Reminder: Yoga at 14:00"
+    assert sent[2][1].startswith("Yoga has no more events in this series, so I removed")
+    assert world.telegram.sent[2][1] == [] and await world.saved() == []
+
+
+async def test_an_end_that_is_explained_gets_no_second_message(world):
+    world.yoga()
+    await world.remind("s", every=True)
+    del world.google.events_by_id["s"]
+    [(_, text)] = await world.until("01-04 14:30", 5)
+    assert "can't find any more events of Yoga" in text and await world.saved() == []
+
+
+async def test_one_cancelled_occurrence_is_passed_over_in_silence(world):
+    world.yoga()
+    await world.remind("s", every=True)
+    world.google.cancel("s_20270104T130000Z")
+    assert await world.until("01-05 13:35", 5) == [("01-05 13:30", "Reminder: Yoga at 14:00")]
+
+
+async def test_every_occurrence_of_a_series_that_moves(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True)
+    await world.until("01-04 13:35", 5)
+    world.move("s", "01-04 16:00", "01-04 17:00")
+    assert await world.until("01-05 16:00", 5) == [
+        ("01-04 15:30", "Reminder: Yoga at 16:00"),
+        ("01-05 15:30", "Reminder: Yoga at 16:00"),
+    ]
+
+
+async def test_an_occurrence_moved_by_hand_after_it_was_announced(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True)
+    await world.until("01-04 13:35", 5)
+    world.move("s_20270104T130000Z", "01-20 18:00", "01-20 19:00")  # beyond the usual list
+    await world.until("01-04 23:00", 5)
+    assert world.telegram.texts == ["Reminder: Yoga at 14:00"]
+    sent = await world.until("01-20 18:00", 30)
+    assert ("01-20 17:30", "Reminder: Yoga at 18:00") in sent
+
+
+# Failures
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        http_error(503),
+        http_error(403, "rateLimitExceeded"),
+        http_error(403, "quotaExceeded"),
+        TimeoutError(),
+        ConnectionResetError(),
+    ],
+)
+async def test_an_outage_is_not_taken_for_a_cancellation_or_a_closed_calendar(world, error, caplog):
+    world.dentist()
+    await world.remind()
+    world.google._fail_on, world.google._error = "get", error
+    [(when, text)] = await world.until("01-04 13:50")
+    assert (when, text) == ("01-04 13:30", f"Reminder: Dentist at 14:00, Main St\n{UNCHECKED}")
+    assert [label for label, _ in world.telegram.sent[0][1]] == BUTTONS
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    # Google answers again. Nothing is repeated, and a move is noticed.
+    world.google._fail_on = ""
+    assert await world.until("01-04 13:56") == []
+    world.move("e", "01-04 15:00", "01-04 16:00")
+    assert await world.until("01-04 14:40") == [
+        ("01-04 14:30", "Reminder: Dentist at 15:00, Main St")
+    ]
+
+
+async def test_a_closed_calendar_pauses_and_comes_back(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True)
+    world.google.calendar_error[HOME] = 404
+    [(when, text)] = await world.until("01-05 15:00", 5)
+    assert when == "01-04 13:30" and UNCHECKED in text and "is paused" in text
+    del world.google.calendar_error[HOME]
+    assert await world.until("01-06 13:35", 5) == [
+        ("01-05 15:30", "Yoga at 14:00 has already started, and I didn't remind you in time."),
+        ("01-06 13:30", "Reminder: Yoga at 14:00"),
+    ]
+
+
+async def test_a_calendar_that_was_closed_for_a_year_comes_back(world):
+    world.yoga("FREQ=DAILY")
+    schedule = await world.remind("s", every=True)
+    link = replace(schedule.event, looked_at=at("01-04 09:00") - timedelta(days=400))
+    linked = await world.calendars.look(link, world.clock.now)
+    assert linked.events
+
+
+async def test_an_unexpected_error_is_worth_an_email(world, caplog):
+    world.dentist()
+    await world.remind()
+    world.google._fail_on, world.google._error = "get", ValueError("Dentist at home-id")
+    assert UNCHECKED in (await world.until("01-04 13:30", 5))[0][1]
+    assert [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert "Dentist" not in caplog.text and "home-id" not in caplog.text
+
+
+async def test_without_telegram_the_next_tick_tries_again(world, caplog):
+    world.dentist()
+    before = await world.remind()
+    before = replace(before, next_at=at("01-04 13:30"))
+    await world.store.save_schedule(before)
+    world.telegram.error = TelegramError("sendMessage", "ConnectError")
+    assert await world.tick("01-04 13:30") == []
+    assert await world.store.schedules() == [before]
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+    await world.tick("01-04 13:35")
+    assert caplog.records[-1].levelname == "ERROR"
+    world.telegram.error = None
+    assert await world.tick("01-04 13:36") == ["Reminder: Dentist at 14:00, Main St"]
+    assert await world.tick("01-04 13:37") == []
+
+
+async def test_a_second_text_that_fails_does_not_repeat_the_first(world, monkeypatch):
+    world.yoga("FREQ=DAILY")
+    schedule = await world.remind("s", every=True, minutes=1500)  # a day and an hour before
+    link = replace(schedule.event, looked_at=at("01-03 09:00"), announced={})
+    await world.store.save_schedule(replace(schedule, event=link, next_at=at("01-04 15:00")))
+    send = world.telegram.send
+
+    async def fail_once(text: str, buttons: Any = None) -> int:
+        if "didn't remind" in text:
+            monkeypatch.setattr(world.telegram, "send", send)
+            raise TelegramError("sendMessage", "ConnectError")
+        return await send(text, buttons)
+
+    monkeypatch.setattr(world.telegram, "send", fail_once)
+    texts = await world.tick("01-04 15:00") + await world.tick("01-04 15:03")
+    assert len(texts) == 2 and texts[0].startswith("Reminder: Yoga on 2027-01-05")
+    assert "Yoga at 14:00 has already started" in texts[1]
+
+
+async def test_logs_hold_no_texts_or_ids(world, caplog):
+    caplog.set_level(logging.DEBUG)
+    world.dentist()
+    await world.remind()
+    for error in (http_error(503), http_error(404), http_error(400), TimeoutError(HOME)):
+        world.google.errors = [error] * 5
+        await world.until(f"{world.clock.now + timedelta(minutes=6):%m-%d %H:%M}")
+    world.telegram.error = TelegramError("sendMessage", "status 400", 400)
+    await world.until("01-04 13:40", 5)
+    for secret in ("Dentist", "Main St", HOME, "home-id"):
+        assert secret not in caplog.text
+
+
+# Many at once
+
+
+class FastLoop(asyncio.SelectorEventLoop):
+    """Its clock jumps to the next timer instead of waiting. Not for work in threads."""
+
+    def __init__(self) -> None:
+        super().__init__(_Jumps(self))
+        self.skipped = 0.0
+
+    def time(self) -> float:
+        return self.skipped
+
+
+class _Jumps(selectors.DefaultSelector):
+    def __init__(self, loop: FastLoop) -> None:
+        super().__init__()
+        self._loop = loop
+
+    def select(self, timeout: float | None = None) -> list:
+        self._loop.skipped += timeout or 0
+        return super().select(0)
+
+
+@pytest.mark.parametrize(("seconds", "took"), [(2, 8), (1000, 30)])
+def test_twenty_looks_at_once_stay_well_within_a_minute(seconds, took):
+    """The second case is a Google that never answers. Each look then ends after 15 seconds."""
+
+    async def tick_with_twenty() -> tuple[int, float, list[str]]:
+        world = World()
+        running = most = 0
+
+        async def look(link: EventLink, now: datetime) -> Any:
+            nonlocal running, most
+            running += 1
+            most = max(most, running)
+            try:
+                await asyncio.sleep(seconds)
+                raise CalendarClosed("closed")
+            finally:
+                running -= 1
+
+        world.calendars.look = look
+        world.dentist()
+        schedule = await world.remind()
+        for number in range(20):
+            await world.store.save_schedule(replace(schedule, id=f"r{number}"))
+        await world.store.delete_schedule("r-e")
+        started = asyncio.get_running_loop().time()
+        texts = await world.tick("01-04 13:30")
+        return most, asyncio.get_running_loop().time() - started, texts
+
+    with asyncio.Runner(loop_factory=FastLoop) as runner:
+        most, elapsed, texts = runner.run(tick_with_twenty())
+    assert most == 5 and elapsed == pytest.approx(took, abs=0.5)
+    assert len(texts) == 20 and all(UNCHECKED in text for text in texts)
+
+
+# Races
+
+
+async def test_one_cancelled_during_the_look_is_neither_sent_nor_brought_back(world):
+    world.dentist()
+    await world.remind()
+    world.google.after["get"] = [lambda: world.store._docs["schedules"].clear()]
+    assert await world.tick("01-04 13:30") == [] and await world.saved() == []
+
+
+async def test_one_cancelled_while_it_is_sent_is_not_brought_back(world, monkeypatch):
+    world.dentist()
+    await world.remind()
+    send = world.telegram.send
+
+    async def send_then_cancel(*args: Any) -> int:
+        await world.store.delete_schedule("r-e")
+        return await send(*args)
+
+    monkeypatch.setattr(world.telegram, "send", send_then_cancel)
+    assert len(await world.tick("01-04 13:30")) == 1 and await world.saved() == []
+
+
+async def test_a_change_by_the_owner_during_a_tick_is_kept(world, monkeypatch):
+    world.dentist()
+    before = await world.remind()
+    send = world.telegram.send
+    link = replace(before.event, minutes_before=10, remind_at=at("01-04 13:50"))
+
+    async def change_then_send(*args: Any) -> int:
+        [read] = await world.store.schedules()
+        await world.store.update_schedule("r-e", title="Teeth")
+        assert await world.store.move_schedule(
+            "r-e", read.next_at, at("01-04 13:35"), event=link, read=read.event
+        )
+        return await send(*args)
+
+    monkeypatch.setattr(world.telegram, "send", change_then_send)
+    await world.tick("01-04 13:30")
+    [kept] = await world.store.schedules()
+    assert (kept.title, kept.event, kept.next_at) == ("Teeth", link, at("01-04 13:35"))
+
+
+# Snooze
+
+
+async def test_snooze_waits_an_hour_and_reads_the_event_again(world):
+    world.dentist()
+    await world.remind(minutes=180)
+    await world.until("01-04 11:01")
+    assert "2027-01-04 12:01" in await world.snooze()
+    assert await world.snooze() == HANDLED  # Telegram can deliver a tap again.
+    world.google.events_by_id["e"]["location"] = "Side St"
+    assert await world.until("01-04 13:30") == [
+        ("01-04 12:01", "Reminder: Dentist at 14:00, Side St")
+    ]
+    assert await world.saved() == ["r-e"]
+    # Once more, from the snoozed one.
+    assert "2027-01-04 14:00" in await world.snooze()
+    assert [text for _, text in await world.until("01-04 14:20")] == [
+        "Reminder: Dentist at 14:00, Side St"
+    ]
+    assert await world.saved() == []
+
+
+async def test_snooze_ends_when_the_event_starts(world):
+    world.dentist()
+    await world.remind()
+    await world.until("01-04 13:31")
+    assert "2027-01-04 14:00" in await world.snooze()
+    assert await world.until("01-04 14:10") == [
+        ("01-04 14:00", "Reminder: Dentist at 14:00, Main St")
+    ]
+
+
+async def test_snooze_of_an_all_day_event_during_its_day(world):
+    world.google.add(HOME, "e", "2027-01-04", "2027-01-05", summary="Fair")
+    await world.remind(days_before=0, at=time(10))
+    await world.until("01-04 10:00", 5)
+    assert "2027-01-04 11:00" in await world.snooze()
+    assert await world.until("01-04 12:00", 5) == [("01-04 11:00", "Reminder: Fair on 2027-01-04")]
+
+
+async def test_snooze_of_a_cancelled_or_started_event_says_so(world):
+    world.dentist()
+    await world.remind()
+    await world.tick("01-04 13:30")
+    world.clock.now = at("01-04 14:01")
+    assert "Dentist at 14:00 has already started" in await world.snooze()
+    assert await world.snooze() == HANDLED
+
+    world.dentist("01-04 18:00", "01-04 19:00")
+    await world.remind()
+    await world.tick("01-04 17:30")
+    del world.google.events_by_id["e"]
+    assert "can't find Dentist at 18:00" in await world.snooze()
+    assert await world.snooze() == HANDLED
+    assert not [id for id in await world.saved() if id.startswith("snooze")]
+
+
+async def test_snooze_after_a_move_leaves_it_to_the_original(world):
+    world.dentist()
+    await world.remind()
+    await world.tick("01-04 13:30")
+    world.move("e", "01-04 16:00", "01-04 17:00")
+    said = await world.snooze()
+    assert "Dentist at 16:00" in said and "again" in said
+    assert await world.until("01-04 16:30") == [
+        ("01-04 15:30", "Reminder: Dentist at 16:00, Main St")
+    ]
+
+
+async def test_snooze_on_an_older_message_after_the_new_time_was_sent(world):
+    world.dentist()
+    await world.remind(minutes=120)
+    await world.until("01-04 12:00", 5)
+    older = world.notice()
+    world.move("e", "01-04 14:30", "01-04 15:00")
+    await world.until("01-04 12:35", 5)
+    assert world.telegram.texts[-1] == "Reminder: Dentist at 14:30, Main St"
+    assert "2027-01-04 13:35" in await world.schedules.snooze(older)
+    assert await world.until("01-04 14:35", 5) == [
+        ("01-04 13:35", "Reminder: Dentist at 14:30, Main St")
+    ]
+
+
+@pytest.mark.parametrize("every", [False, True])
+async def test_an_all_day_series_that_moves_by_a_day(world, every):
+    event = world.google.add(HOME, "s", "2027-01-08", "2027-01-09", summary="Fair")
+    event["recurrence"] = ["RRULE:FREQ=WEEKLY;COUNT=2"]
+    id = "s" if every else "s_20270115"
+    await world.remind(id, every=every, days_before=1, at=time(18))
+    moved = event | {"start": {"date": "2027-01-09"}, "end": {"date": "2027-01-10"}}
+    world.google._change_series("s", moved)
+    sent = await world.until("01-15 18:00", 60)
+    assert sent[-1] == ("01-15 18:00", "Reminder: Fair on 2027-01-16")
+    assert len(sent) == (2 if every else 1)
+    assert "19:00" in await world.snooze()
+    assert (await world.until("01-15 19:00", 60))[-1][1] == "Reminder: Fair on 2027-01-16"
+
+
+async def test_a_clock_change_does_not_move_a_reminder(world):
+    world.clock.now = at("03-26 09:00")
+    event = world.google.add(HOME, "s", "2027-03-26", "2027-03-27", summary="Yoga")
+    event |= {"recurrence": ["RRULE:FREQ=DAILY"]} | google_times("03-26 14:00", "03-26 15:00")
+    await world.remind("s", every=True)
+    assert [when for when, _ in await world.until("03-29 14:00", 30)] == [
+        "03-26 13:30", "03-27 13:30", "03-28 13:30", "03-29 13:30",
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_an_event_that_moves_after_the_snooze(world, cancelled):
+    world.dentist()
+    await world.remind(minutes=120)
+    await world.until("01-04 12:00", 5)
+    await world.snooze()
+    if cancelled:
+        await world.store.delete_schedule("r-e")
+    world.move("e", "01-04 18:00", "01-04 19:00")
+    sent = await world.until("01-04 17:00", 5)
+    # The original says the new time when it is due. Without it, the copy does, and not the old one.
+    when = "01-04 13:00" if cancelled else "01-04 16:00"
+    assert sent == [(when, "Reminder: Dentist at 18:00, Main St")]
+
+
+async def test_an_event_cancelled_after_the_snooze_is_said_once(world):
+    world.dentist()
+    await world.remind(minutes=120)
+    await world.until("01-04 12:00", 5)
+    await world.snooze()
+    del world.google.events_by_id["e"]
+    [(_, text)] = await world.until("01-04 14:30", 5)
+    assert "can't find Dentist" in text and await world.saved() == []
+
+
+async def test_a_snoozed_occurrence_of_every_one_is_a_reminder_of_its_own(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True, minutes=120)
+    await world.until("01-04 12:00", 5)
+    await world.snooze()
+    copy = next(s for s in await world.store.schedules() if s.id.startswith("snooze"))
+    assert not copy.event.every and copy.event.event_id == "s_20270104T130000Z"
+    assert copy.event.announced == {} and copy.event.snooze_of == "r-s"
+    assert await world.until("01-04 23:00", 5) == [("01-04 13:00", "Reminder: Yoga at 14:00")]
+    assert await world.saved() == ["r-s"]
+
+
+async def test_a_snoozed_occurrence_that_is_cancelled_is_said_although_the_series_goes_on(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True, minutes=120)
+    await world.until("01-04 12:00", 5)
+    await world.snooze()
+    world.google.cancel("s_20270104T130000Z")
+    [(when, text)] = await world.until("01-04 23:00", 5)
+    assert when == "01-04 13:00" and "can't find Yoga at 14:00" in text
+    assert await world.saved() == ["r-s"]
+
+
+async def test_a_reminder_that_could_not_be_checked_can_be_snoozed(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True, minutes=120)
+    world.google._fail_on = "get"
+    await world.until("01-04 12:00", 5)
+    assert "13:00" in await world.snooze()
+    assert await world.until("01-04 13:05", 5) == [
+        ("01-04 13:00", f"Reminder: Yoga at 14:00\n{UNCHECKED}")
+    ]
+    assert "14:00" in await world.snooze()
+    world.google._fail_on = ""
+    assert await world.until("01-04 14:05", 5) == [("01-04 14:00", "Reminder: Yoga at 14:00")]
+
+
+async def test_snooze_of_an_event_that_may_have_moved_can_be_tried_again(world):
+    world.dentist()
+    await world.remind()
+    await world.tick("01-04 13:30")
+    world.clock.now = at("01-04 14:01")
+    world.google._fail_on = "get"
+    with pytest.raises(NotSaved, match="again"):
+        await world.snooze()
+    world.google._fail_on = ""
+    assert "already started" in await world.snooze()
+
+
+async def test_a_snoozed_one_waits_for_telegram(world):
+    world.dentist()
+    await world.remind()
+    await world.until("01-04 13:30", 5)
+    await world.snooze()
+    world.telegram.error = TelegramError("sendMessage", "ConnectError")
+    assert await world.tick("01-04 14:00") == []
+    world.telegram.error = None
+    assert await world.tick("01-04 14:01") == ["Reminder: Dentist at 14:00, Main St"]
+
+
+async def test_a_schedule_id_does_not_move_the_next_look(world):
+    world.dentist()
+    before = await world.remind()
+    assert await world.schedules.snooze("r-e") == HANDLED
+    assert await world.store.schedules() == [before]
+
+
+# A split by Jarvis
+
+
+async def split(world: World, id: str, start: str = "", key: str = "k") -> str:
+    """This and the following events, an hour later, as Jarvis saves it."""
+    event, series = await world.calendars.find_with_series(HOME, id)
+    first = event.start + timedelta(hours=1)
+    times = google_times(f"{first:%m-%d %H:%M}", f"{first + timedelta(hours=1):%m-%d %H:%M}")
+    body = {"summary": "Yoga", "recurrence": ["RRULE:FREQ=DAILY"]} | times
+    saved, _ = await world.calendars.save_scope(event, series, "following", body, False, key)
+    return saved
+
+
+THIRD = "s_20270106T130000Z"
+
+
+async def test_every_occurrence_goes_on_with_the_new_series(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True)
+    assert await split(world, THIRD) == "saved"
+    assert await world.until("01-07 14:35", 5) == [
+        ("01-04 13:30", "Reminder: Yoga at 14:00"),
+        ("01-05 13:30", "Reminder: Yoga at 14:00"),
+        ("01-06 14:30", "Reminder: Yoga at 15:00"),
+        ("01-07 14:30", "Reminder: Yoga at 15:00"),
+    ]
+
+
+async def test_one_event_goes_on_in_the_new_series(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s_20270107T130000Z")
+    await split(world, THIRD)
+    assert await world.until("01-07 14:35", 5) == [("01-07 14:30", "Reminder: Yoga at 15:00")]
+
+
+async def test_a_second_split_of_the_new_series_is_followed_too(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True)
+    await split(world, THIRD)
+    new = next(id for id in world.google.events_by_id if id != "s")
+    await split(world, f"{new}_20270107T140000Z", key="k2")
+    sent = await world.until("01-07 15:35", 5)
+    assert [when for when, _ in sent][-2:] == ["01-06 14:30", "01-07 15:30"]
+
+
+async def test_the_links_are_saved_before_the_new_series(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True)
+    seen = []
+    world.google.before["insert"] = [
+        lambda: seen.append(world.store._docs["schedules"]["r-s"]["event"]["split_off"])
+    ]
+    await split(world, THIRD)
+    assert len(seen[0]) == 1
+
+
+@pytest.mark.parametrize("ending", [http_error(400), None])
+async def test_a_new_series_under_another_id_is_followed_also_if_the_old_one_stays(world, ending):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True)
+    await split(world, THIRD)
+    first = next(id for id in world.google.events_by_id if id != "s")
+    # The owner deletes it and undoes the end of the old one. Then the same request comes again.
+    del world.google.events_by_id[first]
+    world.google.events_by_id["s"]["recurrence"] = ["RRULE:FREQ=DAILY"]
+    world.google.old[first] = {"id": first, "status": "cancelled", "etag": "1"} | google_times(
+        "01-06 15:00", "01-06 16:00"
+    )
+    insert = world.google.insert
+
+    def refuse_the_first(**options: Any) -> Any:
+        if options["body"]["id"] == first:
+            world.google.before["insert"] = [http_error(409)]
+        return insert(**options)
+
+    world.google.insert = refuse_the_first
+    world.google.before["patch"] = [ending] if ending else []
+    assert await split(world, THIRD) == ("both" if ending else "saved")
+    second = next(id for id in world.google.events_by_id if id != "s")
+    [kept] = await world.store.schedules()
+    assert second != first and second in kept.event.split_off
+    sent = await world.until("01-06 14:35", 5)
+    assert ("01-06 14:30", "Reminder: Yoga at 15:00") in sent
+
+
+async def test_without_the_links_there_is_no_split(world, monkeypatch, caplog):
+    world.yoga("FREQ=DAILY")
+    before = await world.remind("s", every=True)
+
+    async def fail(*args: Any, **options: Any) -> bool:
+        raise ConnectionError(HOME)
+
+    monkeypatch.setattr(world.store, "move_schedule", fail)
+    with pytest.raises(Exception, match="Nothing was changed"):
+        await split(world, THIRD)
+    assert world.google.writes == [] and await world.store.schedules() == [before]
+    assert HOME not in caplog.text
+
+
+async def test_a_split_waits_for_a_tick_that_is_sending(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True)
+    world.clock.now = at("01-04 13:30")
+    [leased] = await world.store.lease_due(world.clock.now, 120)
+
+    def end() -> None:
+        if len(world.waited) == 3:
+            world.store._docs["schedules"]["r-s"]["lease_until"] = None
+
+    world.while_waiting = end
+    await split(world, THIRD)
+    assert len(world.waited) == 3
+    [kept] = await world.store.schedules()
+    assert len(kept.event.split_off) == 1
+
+
+async def test_the_wait_for_a_tick_that_never_ends_is_bounded(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True)
+    world.clock.now = at("01-04 13:30")
+    [leased] = await world.store.lease_due(world.clock.now, 120)
+    assert await split(world, THIRD) == "saved"
+    assert sum(world.waited) <= 30
+    # What that tick then saves loses, so the split stays followed.
+    assert not await world.store.move_schedule(
+        "r-s", leased.next_at, at("01-04 13:35"), event=leased.event, read=leased.event
+    )
+    [kept] = await world.store.schedules()
+    assert len(kept.event.split_off) == 1
+
+
+async def test_a_split_during_a_look_is_seen_by_the_next_tick(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True)
+    await world.until("01-04 13:29")
+
+    def follow() -> None:
+        doc = world.store._docs["schedules"]["r-s"]
+        doc["event"]["split_off"] = {"n": "2027-01-06T14:00:00"}
+        doc["lease_until"] = None
+
+    world.google.after["instances"] = [follow]
+    assert await world.tick("01-04 13:30") == []
+    assert await world.tick("01-04 13:31") == ["Reminder: Yoga at 14:00"]
+    [kept] = await world.store.schedules()
+    assert kept.event.split_off == {"n": "2027-01-06T14:00:00"}
+
+
+async def test_only_links_to_that_series_are_saved(world):
+    world.yoga("FREQ=DAILY")
+    world.dentist("01-10 14:00", "01-10 15:00")
+    other = await world.remind()
+    await split(world, THIRD)
+    assert await world.store.schedules() == [other]

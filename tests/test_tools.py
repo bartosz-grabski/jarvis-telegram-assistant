@@ -32,6 +32,7 @@ NAMES = [
     "change_event",
     "change_schedule",
     "create_event",
+    "create_event_reminder",
     "create_reminder",
     "create_sheet_check",
     "create_sheet_file",

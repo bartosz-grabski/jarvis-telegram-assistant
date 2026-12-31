@@ -21,6 +21,7 @@ from google.oauth2 import id_token
 from assistant import queue as queue_module
 from assistant.config import Limits
 from assistant.drive import Folder
+from assistant.event_links import Followers
 from assistant.runner import RunRequest
 from assistant.sheets import CellChange, Sheets
 from assistant.store import MemoryStore
@@ -111,7 +112,7 @@ async def test_each_client_gets_its_own_setting(main, monkeypatch):
         monkeypatch.setattr(main, name, make)
 
     names = ["AsyncClient", "Telegram", "Folder", "Creator", "AsyncAnthropic", "Queue"]
-    for name in [*names, "calendar_service", "Calendars", "create_app"]:
+    for name in [*names, "calendar_service", "Calendars", "Schedules", "create_app"]:
         record(name)
     make_agent = main.ClaudeAgent
     contexts = []
@@ -127,7 +128,9 @@ async def test_each_client_gets_its_own_setting(main, monkeypatch):
     ids, address, seconds, zone, limits = made["Calendars"][0][1:]
     assert (ids, address, seconds) == (("home", "work"), "bot@example.com", 7)
     assert (zone.key, limits.google_call) == ("Asia/Kolkata", 7)
+    assert isinstance(made["Calendars"][1]["follow"], Followers)
     [context] = contexts
+    assert made["Schedules"][1]["calendars"] is context.calendars
     assert context.calendars.ids == ("home", "work")
     assert made["AsyncClient"][1] == {"project": "the-project"}
     assert made["Telegram"][0][:2] == ("the-telegram-token", 42)

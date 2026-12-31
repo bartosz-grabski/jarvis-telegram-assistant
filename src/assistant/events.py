@@ -377,6 +377,11 @@ def end_before(rule: tuple[str, ...], start: datetime | date) -> tuple[str, ...]
     return tuple(end(line) if is_rrule(line) else line for line in rule)
 
 
+def has_end(rule: Sequence[str]) -> bool:
+    """Whether a series stops by itself. Without a rule, it has only single dates."""
+    return all({"COUNT", "UNTIL"} & rule_parts(line).keys() for line in rule if is_rrule(line))
+
+
 def count_of(rule: tuple[str, ...]) -> int | None:
     counts = [rule_parts(line).get("COUNT") for line in rule if is_rrule(line)]
     return next((int(count) for count in counts if count), None)

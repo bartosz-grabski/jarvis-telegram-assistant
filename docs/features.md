@@ -68,7 +68,7 @@ A reminder sends a text at a set time, once or every day, week or month. Its mes
 
 **Settings and limits:** `time_zone`, and `limits.approval_hours` for the buttons. Jarvis looks every minute for what is due. A message that is more than 5 minutes late says so.
 
-**It can't:** repeat every year or every few days or weeks. It also can't do work that needs judgement at a set time, such as "every Friday, sum up my week". Its text is fixed when you set it.
+**It can't:** repeat every year or every few days or weeks. It also can't do work that needs judgement at a set time, such as "every Friday, sum up my week". Its text is fixed when you set it. For something in your calendar, use an [event reminder](#google-calendar), which follows the event.
 
 ## Sheet checks
 
@@ -129,7 +129,22 @@ Three things wait for a tap on a button:
 
 Until you tap, nothing changes and nobody is emailed. Then Jarvis reads the event again, and does nothing if it, or what could be lost, changed since the message. If the event has guests, it asks Google to email all of them, also about a deletion, and says so if it can't confirm that. An event whose only guest is you counts as having none. If Google is busy and nothing was sent, you can tap the button again.
 
-**Try it:** "What's my schedule for today?", "Am I free on Friday afternoon?", "Who is coming to the review?", "Add the dentist on Friday at 14:00", "Move the dentist to 15:00", "Yoga every Monday at 18:00 until June", "Move yoga to Tuesdays from next week on", "Delete the dentist on Friday"
+**Event reminders** tell you in Telegram about an event before it starts, and follow it if it moves. They work for every event that Jarvis can read, also one that it can't change:
+
+> Reminder: Dentist at 14:00, 12 High Street
+
+- **When:** up to 4 weeks before the start, in minutes, hours or days, or up to 60 days before at a time that you choose. An event that lasts all day needs the second form. If you don't say when, Jarvis asks. It refuses a time that has passed, or one after the event starts.
+- **One event or every one:** for a repeating event, Jarvis asks which you mean. A reminder for every event goes on to the next one by itself.
+- **If the event moves,** the reminder moves with it. If it was already sent, it is sent again for the new time, or at once if that time has passed.
+- **If the event is cancelled,** the reminder is removed and one message says so. If only one event of a series is cancelled, a reminder for every event goes on to the next in silence. When a series ends, one message says that too.
+- **If the event started before Jarvis could remind you,** for example because the calendar was closed to it, one message says so.
+- **If you change this and following events with Jarvis,** the reminder goes on with the new series.
+- **Done** only confirms. **Snooze** sends the reminder again in an hour, or when the event starts if that is sooner. Jarvis reads the event again first. If it is gone or has started, it says so instead. If it has moved, the reminder comes at the new time.
+- **If Google can't be reached,** the reminder comes at the last known time, and says that the time couldn't be checked. If the calendar is no longer shared or listed, the next reminder still comes that way. Then it pauses, says so once, and goes on when Jarvis can open the calendar again.
+
+Jarvis looks at these events about every 5 minutes, and again just before it sends a reminder. This doesn't use Claude. "Which reminders do I have?" lists them too, and "Remind me an hour before instead" changes the time.
+
+**Try it:** "Remind me half an hour before the dentist", "Remind me of every yoga class the day before at 18:00", "What's my schedule for today?", "Am I free on Friday afternoon?", "Who is coming to the review?", "Add the dentist on Friday at 14:00", "Move the dentist to 15:00", "Yoga every Monday at 18:00 until June", "Move yoga to Tuesdays from next week on", "Delete the dentist on Friday"
 
 > Today:
 > 09:30–10:00 Stand-up
@@ -155,9 +170,9 @@ Before a change to an event with guests:
 5. Run `uv run python scripts/deploy.py`.
 6. Ask "What's my schedule for today?".
 
-**Settings and limits:** `calendar_ids`, and `time_zone` for all times, whatever zone the calendar uses. `limits.calendar_days` and `limits.calendar_events` limit one listing. Jarvis says so if a list was cut off. `limits.calendar_events` is also how many events of a series are checked before it is moved or split. `limits.approval_hours` is how long the buttons work.
+**Settings and limits:** `calendar_ids`, and `time_zone` for all times, whatever zone the calendar uses. `limits.calendar_days` and `limits.calendar_events` limit one listing. Jarvis says so if a list was cut off. `limits.calendar_events` is also how many events of a series are checked before it is moved or split. `limits.approval_hours` is how long the buttons work, also those of an event reminder.
 
-**It can't:** invite or remove guests, change how often an event repeats, or switch a series between all day and a time. It can't change this and following events if they have guests, because it can't add them to the new series. It refuses to move or split a series if it can't do that safely, such as moving "every second Tuesday of the month" to another day, moving a series whose first event isn't on a day that its rule names, or splitting a series with a set number of events that is too long to count. It can't change or delete events that someone else organises, or birthdays, focus time, out of office and events made from Gmail. Use Google Calendar for those. [Undo](#undo) doesn't cover events. Jarvis also can't see a calendar that isn't both shared with it and listed in `calendar_ids`. If the permission hides an event's details, it sees only that you are busy.
+**It can't:** follow a reminder to the new part of a series that you split in Google Calendar itself: it says that the old series has ended, or that it can't find the event, so ask for a new reminder. It also can't invite or remove guests, change how often an event repeats, or switch a series between all day and a time. It can't change this and following events if they have guests, because it can't add them to the new series. It refuses to move or split a series if it can't do that safely, such as moving "every second Tuesday of the month" to another day, moving a series whose first event isn't on a day that its rule names, or splitting a series with a set number of events that is too long to count. It can't change or delete events that someone else organises, or birthdays, focus time, out of office and events made from Gmail. Use Google Calendar for those. [Undo](#undo) doesn't cover events. Jarvis also can't see a calendar that isn't both shared with it and listed in `calendar_ids`. If the permission hides an event's details, it sees only that you are busy.
 
 ## Remembered facts
 

@@ -591,13 +591,24 @@ class FakeCalendar:
             "instances", calendarId, lambda _: self._instances(calendarId, eventId, **options)
         )
 
-    def _instances(self, calendar: str, id: str, showDeleted: bool = False, **page: Any) -> dict:
+    def _instances(
+        self,
+        calendar: str,
+        id: str,
+        showDeleted: bool = False,
+        originalStart: str = "",
+        **page: Any,
+    ) -> dict:
         if "recurrence" not in self._in(calendar, id):
             raise http_error(400)
         found = [e for e in self._occurrences(id) if showDeleted or e["status"] != "cancelled"]
         if showDeleted and self.lists_old:
             found += [e for e in self.old.values() if e["recurringEventId"] == id]
-        return self._page(self._with_cancelled(found), **page)
+        found = self._with_cancelled(found)
+        if originalStart:
+            at = self._time(_google_time(originalStart))
+            found = [e for e in found if self._time(_planned(e)) == at]
+        return self._page(found, **page)
 
     def _with_cancelled(self, occurrences: list[dict]) -> list[dict]:
         extra = []

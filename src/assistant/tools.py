@@ -19,6 +19,12 @@ from pydantic import (
 from assistant.calendars import CalendarError
 from assistant.drive import NotInFolder
 from assistant.event_tools import TOOLS as EVENT_TOOLS
+from assistant.event_tools import (
+    ReminderTimes,
+    change_event_reminder,
+    describe_reminder,
+    saved_reminder,
+)
 from assistant.help import help_text
 from assistant.models import CellChange, PendingFile, Prompt, Repeat, Schedule, SheetCheck
 from assistant.reader import ReadError
@@ -251,7 +257,7 @@ class CreateSheetCheck(Timing):
     )
 
 
-class ChangeSchedule(Timing):
+class ChangeSchedule(Timing, ReminderTimes):
     id: str
     title: Name | None = None
     text: Words | None = Field(None, description="Only for reminders.")
@@ -472,8 +478,19 @@ async def _change_schedule(args: ChangeSchedule, ctx: ToolContext) -> ToolOutcom
         raise ToolError("Nothing to change was given.")
     if args.text and schedule.kind != "reminder":
         raise ToolError("Only a reminder has a text.")
-    if (args.next_at or args.repeat) and schedule.kind == "event_reminder":
-        raise ToolError("The time of this reminder follows its event, so it can't be set.")
+    if (args.next_at or args.repeat) and schedule.event:
+        raise ToolError(
+            "The time of this reminder follows its event. Give minutes_before, or days_before and "
+            "at."
+        )
+    if (times := args.for_event) and not schedule.event:
+        raise ToolError(
+            "Only an event reminder has minutes_before, days_before and at. Give next_at or repeat."
+        )
+    if times:
+        schedule = await change_event_reminder(schedule, times, ctx)
+        if not args.title:
+            return await saved_reminder(schedule, "Changed", ctx)
     changes: dict[str, Any] = {}
     if args.title:
         changes["title"] = args.title
@@ -510,6 +527,8 @@ async def _save_schedule(schedule: Schedule, ctx: ToolContext) -> ToolOutcome:
 
 
 async def _saved(schedule: Schedule, verb: str, ctx: ToolContext) -> ToolOutcome:
+    if schedule.event:
+        return await saved_reminder(schedule, verb, ctx)
     kind = schedule.kind.replace("_", " ")
     zone = ctx.owner.time_zone
     next_at = _local(schedule.next_at, zone)
@@ -534,6 +553,8 @@ def _local(moment: datetime, zone: ZoneInfo) -> str:
 
 
 def _describe(schedule: Schedule, zone: ZoneInfo) -> dict:
+    if schedule.event:
+        return describe_reminder(schedule, zone)
     described: dict[str, Any] = {
         "id": schedule.id,
         "title": schedule.title,
@@ -680,22 +701,26 @@ def build_registry() -> Registry:
             ),
             Tool(
                 "list_schedules",
-                "List all reminders and sheet checks, with their ids and next runs.",
+                "List all reminders, sheet checks and event reminders, with their ids and next "
+                "times. An event reminder that is already_sent stays until the event starts, and "
+                "is sent again if that moves.",
                 NoInput,
                 "read",
                 _list_schedules,
             ),
             Tool(
                 "change_schedule",
-                "Change a schedule's title, text or time. Fields left out stay as they are. To "
-                "change a check's columns, or to stop repeating, cancel it and create a new one.",
+                "Change a schedule's title, text or time. Fields left out stay as they are. An "
+                "event reminder takes minutes_before, or days_before and at, instead of next_at "
+                "and repeat. To change a check's columns, or to stop repeating, cancel it and "
+                "create a new one.",
                 ChangeSchedule,
                 "write",
                 _change_schedule,
             ),
             Tool(
                 "cancel_schedule",
-                "Cancel a reminder or sheet check for good.",
+                "Cancel a reminder, sheet check or event reminder for good.",
                 CancelSchedule,
                 "write",
                 _cancel_schedule,

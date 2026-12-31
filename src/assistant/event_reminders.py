@@ -57,6 +57,19 @@ def _remind_at(link: EventLink, start: datetime, all_day: bool, zone: ZoneInfo) 
     return moment if all_day else min(moment, start)
 
 
+def is_after_start(link: EventLink, event: Event, zone: ZoneInfo) -> bool:
+    """Whether the chosen time of day comes after the start, which `remind_at` then uses instead."""
+    start = starts_at(event, zone).astimezone(UTC)
+    return not event.all_day and _remind_at(link, start, True, zone) > start
+
+
+def first_to_wait_for(link: EventLink, now: datetime) -> datetime:
+    """No event that starts before this still has its reminder to come."""
+    if link.minutes_before is not None:
+        return now + timedelta(minutes=link.minutes_before)
+    return now + timedelta(days=link.days_before or 0)
+
+
 def skip_passed(
     link: EventLink,
     events: list[Event],
@@ -88,7 +101,7 @@ def expected_at(
     """
     if link.every:
         keys = set(link.announced)
-        if _is_unsent(link):
+        if is_unsent(link):
             keys.add(link.original_start)
     else:
         keys = {_planned_one(link, zone)} if link.series_id else set()
@@ -208,7 +221,7 @@ def without_look(link: EventLink, now: datetime, zone: ZoneInfo, closed: bool) -
     if link.paused:
         return Step([], link, now + PAUSED_LOOK)
     next_look = now + LOOK_EVERY
-    waits = _is_unsent(link)
+    waits = is_unsent(link)
     if waits and now < link.remind_at:
         return Step([], link, min(next_look, link.remind_at))
 
@@ -226,6 +239,118 @@ def without_look(link: EventLink, now: datetime, zone: ZoneInfo, closed: bool) -
             texts = [f"I can no longer open the calendar of {name}. Its reminder {paused}"]
         link, next_look = replace(link, paused=True), now + PAUSED_LOOK
     return Step(texts, link, next_look, sent)
+
+
+def series_over(link: EventLink) -> str:
+    """For `every`, if `after_look` ends it without a text. A split made elsewhere isn't seen."""
+    return (
+        f"{link.title or 'An event'} has no more events in this series, so I removed its "
+        "reminder. If it goes on as a new series, ask me for a new one."
+    )
+
+
+# Snoozed copies. Each is a link to one event, is sent once, and is only looked at when it is due.
+# As long as the reminder it was made from exists, that one says so if the event moves.
+
+
+def one_of(
+    link: EventLink, event: Event | None, zone: ZoneInfo, series: Sequence[Event] = ()
+) -> EventLink:
+    """A link to the one event that a reminder was just sent for.
+
+    Without the event, because it couldn't be read, `link` is from `without_look` and shows it.
+    """
+    link = replace(link, announced={}, paused=False)
+    if event is None:
+        if link.every:
+            # A key is a time by the clock of `series_zone`, and is read as one.
+            link = replace(link, every=False, original_start=link.original_start.partition(" ")[0])
+        return link
+    if link.every:
+        [part] = [each for each in series if each.id == event.series_id]
+        link = replace(
+            link,
+            every=False,
+            event_id=event.id,
+            original_start=event.original_start,
+            series_id=part.id,
+            series_start=part.start.isoformat(),
+            series_zone=part.zone,
+            split_off={},
+        )
+    return _showing(link, _find(link, [event], zone, ())[0])
+
+
+def snooze(
+    link: EventLink,
+    events: Sequence[Event] | None,
+    until: datetime,
+    now: datetime,
+    zone: ZoneInfo,
+    original: EventLink | None,
+) -> tuple[EventLink, datetime] | str | None:
+    """What to save after a tap, and when to send it: at `until`, or at the start if sooner.
+
+    A text says why there is nothing to wait for. None: the event should have started, but may have
+    moved. `link` is from `one_of`, and `events` are None if they couldn't be read. `original` is
+    the link of the reminder it comes from, if that still exists.
+    """
+    now = now.astimezone(UTC)
+    left = False
+    if events is not None:
+        found = _find(link, events, zone, ())
+        if not found:
+            return _not_there(link, now, zone)
+        # Unless that was said for the new time already, in a later message than the tapped one.
+        left = _is_left_to(original, link, found[0])
+        left = left and found[0].start not in original.announced.values()
+        link = _showing(link, found[0])
+    # An all-day event has started at midnight, but is still worth a reminder during its day.
+    over = _closes(link.starts_at, link.all_day, now - LOOK_EVERY, zone)
+    start = link.starts_at if link.all_day and link.starts_at > now else over
+    if over <= now:
+        started = f"{_known_name(link, now, zone)} has already started."
+        return None if events is None else started
+    if left:
+        return f"It has moved: {_known_name(link, now, zone)}. I'll remind you again for that."
+    return link, min(until.astimezone(UTC), start)
+
+
+def after_snooze(
+    link: EventLink,
+    events: Sequence[Event] | None,
+    due: datetime,
+    now: datetime,
+    zone: ZoneInfo,
+    original: EventLink | None,
+) -> Step:
+    """What to send for a snoozed copy that was due at `due`. It is always removed.
+
+    The other arguments are as for `snooze`.
+    """
+    now = now.astimezone(UTC)
+    moved = False
+    if events is not None:
+        found = _find(link, events, zone, ())
+        if not found:
+            # A reminder for one event says this itself, but one for every occurrence goes on.
+            told = original and not original.every
+            return Step([] if told else [_not_there(link, now, zone)], None, None)
+        moved = _is_left_to(original, link, found[0])
+        link = _showing(link, found[0])
+    name = _known_name(link, now, zone)
+    if moved:
+        return Step([], None, None)
+    if _closes(link.starts_at, link.all_day, due.astimezone(UTC), zone) <= now:
+        return Step([f"{name} has {NOT_IN_TIME}"], None, None)
+    unchecked = f"\n{UNCHECKED}" if events is None else ""
+    text = f"{_reminder(name, link.place)}{unchecked}"
+    return Step([text], None, None, (link.event_id if events is None else found[0].event.id,))
+
+
+def _is_left_to(original: EventLink | None, link: EventLink, found: _Found) -> bool:
+    """Whether it has moved, and the original reminder says so."""
+    return original is not None and found.start != link.starts_at
 
 
 # Occurrences
@@ -371,7 +496,7 @@ def _known_key(link: EventLink) -> str:
     return link.original_start if link.every else ONLY
 
 
-def _is_unsent(link: EventLink) -> bool:
+def is_unsent(link: EventLink) -> bool:
     if link.starts_at is None or link.remind_at is None:
         return False
     return link.starts_at not in link.announced.values()
@@ -384,14 +509,14 @@ def _known_close(link: EventLink, zone: ZoneInfo) -> datetime:
 def _is_over(link: EventLink, now: datetime, zone: ZoneInfo) -> bool:
     """Whether the event it knows was announced and has started."""
     known = link.starts_at is not None and link.remind_at is not None
-    return known and not _is_unsent(link) and _known_close(link, zone) <= now
+    return known and not is_unsent(link) and _known_close(link, zone) <= now
 
 
 def _is_awaited(link: EventLink, zone: ZoneInfo) -> bool:
     """Whether the event it knows was still to be sent at the last look."""
     if link.looked_at is None:
         return True
-    return _is_unsent(link) and _known_close(link, zone) > link.looked_at
+    return is_unsent(link) and _known_close(link, zone) > link.looked_at
 
 
 def _showing(link: EventLink, found: _Found) -> EventLink:
@@ -445,12 +570,13 @@ def _too_late(missed: list[_Found], now: datetime, zone: ZoneInfo) -> str:
     return f"{many} The last was{when}."
 
 
+def _not_there(link: EventLink, now: datetime, zone: ZoneInfo) -> str:
+    name = _known_name(link, now, zone)
+    return f"I can't find {name} any more. It was probably cancelled or deleted."
+
+
 def _gone(link: EventLink, now: datetime, zone: ZoneInfo) -> str:
     if link.every:
         title = link.title or "this series"
         return f"I can't find any more events of {title}, so I removed its reminder."
-    name = _known_name(link, now, zone)
-    return (
-        f"I can't find {name} any more. It was probably cancelled or deleted, "
-        "so I removed its reminder."
-    )
+    return f"{_not_there(link, now, zone).removesuffix('.')}, so I removed its reminder."

@@ -24,6 +24,7 @@ DESCRIBED = {
     "change_event": "change an event",
     "change_schedule": "move",
     "create_event": "Create events",
+    "create_event_reminder": "Event reminder",
     "create_reminder": "Reminder",
     "create_sheet_check": "Sheet check",
     "create_sheet_file": "create a new Google Sheet",

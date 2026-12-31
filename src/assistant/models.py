@@ -202,7 +202,7 @@ class EventLink:
     # The start that was last announced, by occurrence. The keys are for event_reminders.py.
     announced: dict[str, datetime] = field(default_factory=dict)
     paused: bool = False  # the calendar can't be opened, and the owner was told
-    snoozed: bool = False
+    snooze_of: str = ""  # for a snoozed copy: the ID of the schedule it was sent for
     looked_at: datetime | None = None  # when the events were last read
     series_zone: str = ""  # of the series when the link was made
     # Series split off this one, by ID, with the key of the first occurrence of each.

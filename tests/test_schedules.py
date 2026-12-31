@@ -13,7 +13,6 @@ from assistant.events import from_google, version
 from assistant.models import (
     CellChange,
     EditRecord,
-    EventLink,
     PendingEdit,
     PendingEvent,
     PendingFile,
@@ -116,16 +115,6 @@ def watering(next_at: datetime, repeat: Repeat | None = NINE, **changes) -> Sche
 
 def reminder(next_at: datetime, repeat: Repeat | None = None, id: str = "call") -> Schedule:
     return Schedule(id, "Dentist", "reminder", next_at, repeat, text="Call the dentist")
-
-
-async def test_event_reminder_is_neither_sent_as_text_nor_lost(schedules, store, telegram, clock):
-    link = EventLink("c1", "e1", minutes_before=30)
-    saved = Schedule("s1", "Dentist", "event_reminder", clock.now, event=link)
-    await store.save_schedule(saved)
-    await schedules.tick()
-    assert telegram.sent == []
-    [kept] = await store.schedules()
-    assert replace(kept, lease_until=None) == saved
 
 
 # Next run

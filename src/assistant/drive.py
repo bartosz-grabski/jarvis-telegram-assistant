@@ -8,9 +8,12 @@ from typing import Any
 
 import google.auth
 import httplib2
+from google.auth.exceptions import GoogleAuthError, TransportError
 from google_auth_httplib2 import AuthorizedHttp
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from googleapiclient.http import HttpRequest
+from httplib2 import HttpLib2Error
 
 SCOPES = [
     "https://www.googleapis.com/auth/drive",
@@ -76,6 +79,14 @@ def _service(name: str, version: str, credentials: Any, google_call_seconds: flo
 async def call_google(request: Any, seconds: float) -> Any:
     """Run a request in a thread. After a TimeoutError, a write may still have gone through."""
     return await asyncio.wait_for(asyncio.to_thread(request.execute), seconds)
+
+
+def is_temporary(error: Exception) -> bool:
+    if isinstance(error, HttpError):
+        return error.status_code == 429 or error.status_code >= 500
+    if isinstance(error, GoogleAuthError):
+        return isinstance(error, TransportError) or error.retryable
+    return isinstance(error, OSError | HttpLib2Error)  # OSError includes TimeoutError.
 
 
 class Folder:

@@ -1,4 +1,7 @@
-"""Reminders, sheet checks and their buttons, and the every-minute tick. Claude isn't used here."""
+"""Reminders, sheet checks and their buttons, and the every-minute tick. Claude isn't used here.
+
+When an event reminder is due, and what it says, is worked out in event_reminders.py.
+"""
 
 import asyncio
 import logging
@@ -9,17 +12,32 @@ from datetime import UTC, date, datetime, time, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from google.auth.exceptions import GoogleAuthError, TransportError
 from googleapiclient.errors import HttpError
-from httplib2 import HttpLib2Error
 from pydantic import TypeAdapter
 
-from assistant.calendars import Calendars, unconfirmed
+from assistant.calendars import (
+    NOT_SET_UP,
+    CalendarClosed,
+    Calendars,
+    Linked,
+    may_answer_later,
+    unconfirmed,
+)
 from assistant.config import Limits
-from assistant.drive import NotInFolder
+from assistant.drive import NotInFolder, is_temporary
+from assistant.event_reminders import (
+    Step,
+    after_look,
+    after_snooze,
+    one_of,
+    series_over,
+    snooze,
+    without_look,
+)
 from assistant.logs import describe_error
 from assistant.models import (
     CellChange,
+    EventLink,
     Notice,
     NoticeRow,
     PendingEdit,
@@ -44,6 +62,10 @@ LATE = timedelta(minutes=5)
 RETRY_GOOGLE_FOR = timedelta(hours=1)
 SNOOZE = timedelta(hours=1)
 DROP_REPLY_AFTER = timedelta(hours=24)
+LOOKS_AT_ONCE = 5
+# For all looks at events in a tick. Those not done by then count as failed, because Google Cloud
+# gives up on a tick after 60 seconds.
+LOOKS_SECONDS = 30
 DEFAULT_LIMITS = Limits()
 HANDLED = "That button was already used or has expired."
 
@@ -52,6 +74,14 @@ _schedule_json = TypeAdapter(Schedule)
 
 class NotSaved(Exception):
     """Nothing was saved and the button still works. The message is fit to show the user."""
+
+
+@dataclass(frozen=True)
+class _Looks:
+    """Shared by the event reminders of one tick. `started` is by the clock of the event loop."""
+
+    free: asyncio.Semaphore
+    started: float
 
 
 @dataclass(frozen=True)
@@ -133,7 +163,8 @@ class Schedules:
         """
         now = self._clock()
         due = await self._store.lease_due(now, LEASE_SECONDS)
-        await asyncio.gather(*(self._run(schedule, now) for schedule in due))
+        looks = _Looks(asyncio.Semaphore(LOOKS_AT_ONCE), asyncio.get_running_loop().time())
+        await asyncio.gather(*(self._run(schedule, now, looks) for schedule in due))
         for run in await self._store.stuck_runs(now, self._limits.stop + STUCK_AFTER_LIMIT):
             await self._report_stuck(run, now)
         # By then the request that claimed the button has ended.
@@ -143,24 +174,26 @@ class Schedules:
         for reply in await self._store.lease_replies(now, LEASE_SECONDS):
             await self._send_reply(reply, now)
 
-    async def _run(self, schedule: Schedule, now: datetime) -> None:
+    async def _run(self, schedule: Schedule, now: datetime, looks: _Looks) -> None:
         """If this fails before the schedule moves, it runs again when the lease ends."""
-        if schedule.kind == "event_reminder":
-            # It would be sent without a look at the event, and then deleted.
-            logger.error("Schedule %s is an event reminder, which can't be sent yet", schedule.id)
-            return
         try:
+            if schedule.event:
+                await self._run_event(schedule, schedule.event, now, looks)
+                return
             try:
                 next_at = await self._send(schedule, now)
             except TelegramError as error:
-                # A reminder that stays undelivered is worth an email.
-                level = logging.ERROR if now - schedule.next_at >= LATE else logging.WARNING
-                logger.log(level, "Schedule %s was not delivered: %s", schedule.id, error)
+                self._log_undelivered(schedule, now, error)
                 next_at = schedule.next_at
             # Does nothing if the schedule was cancelled or moved in the meantime.
             await self._store.move_schedule(schedule.id, schedule.next_at, next_at)
         except Exception as error:
             logger.error("Schedule %s failed: %s", schedule.id, describe_error(error))
+
+    def _log_undelivered(self, schedule: Schedule, now: datetime, error: TelegramError) -> None:
+        """A reminder that stays undelivered is worth an email."""
+        level = logging.ERROR if now - schedule.next_at >= LATE else logging.WARNING
+        logger.log(level, "Schedule %s was not delivered: %s", schedule.id, error)
 
     async def _send(self, schedule: Schedule, now: datetime) -> datetime | None:
         """Send the message, if any. Returns when to run next, or None if finished."""
@@ -168,7 +201,7 @@ class Schedules:
             next_at = next_time(schedule.repeat, now, self._zone) if schedule.repeat else None
             due = await self._find_due(schedule.check, now) if schedule.check else None
         except Exception as error:
-            if _is_temporary(error) and now - schedule.next_at < RETRY_GOOGLE_FOR:
+            if is_temporary(error) and now - schedule.next_at < RETRY_GOOGLE_FOR:
                 logger.warning("Schedule %s will retry: %s", schedule.id, type(error).__name__)
                 return schedule.next_at
             return await self._report_broken(schedule, now, error)
@@ -281,6 +314,124 @@ class Schedules:
         if lines and undated:
             lines.append(f"No date in column {due_col}: {', '.join(undated)}.")
         return _Due(rows, lines)
+
+    # Event reminders. Their next run is the next look at the event, which often sends nothing.
+
+    async def _run_event(
+        self, schedule: Schedule, link: EventLink, now: datetime, looks: _Looks
+    ) -> None:
+        linked, closed = None, False
+        try:
+            async with asyncio.timeout_at(looks.started + LOOKS_SECONDS), looks.free:
+                linked = await self._look(link, now)
+        except Exception as error:
+            closed = isinstance(error, CalendarClosed)
+            self._log_unread(f"Schedule {schedule.id}", error)
+        step = await self._next_step(schedule, link, linked, closed, now)
+        cancelled = step.link is None and bool(step.texts)
+        if step.link is None and not step.texts and link.every:
+            step = replace(step, texts=[series_over(link)])
+
+        if step.texts:
+            # It may have been cancelled, changed or split during the look.
+            current = await self._find(schedule.id)
+            if not current or (current.next_at, current.event) != (schedule.next_at, link):
+                return
+            try:
+                await self._tell_step(schedule, step, linked, now)
+            except TelegramError as error:
+                self._log_undelivered(schedule, now, error)
+                await self._store.move_schedule(schedule.id, schedule.next_at, schedule.next_at)
+                return
+        # Does nothing if someone changed it in the meantime. The next tick then sees that.
+        saved = await self._store.move_schedule(
+            schedule.id, schedule.next_at, step.next_look, event=step.link, read=link
+        )
+        if saved and cancelled:
+            # The owner knows now, so its snoozed copies needn't say it again.
+            for copy in await self._store.schedules():
+                if copy.event and copy.event.snooze_of == schedule.id:
+                    await self._store.delete_schedule(copy.id)
+
+    async def _look(self, link: EventLink, now: datetime) -> Linked:
+        if self._calendars is None:
+            raise CalendarClosed(NOT_SET_UP)
+        async with asyncio.timeout(self._limits.google_call):
+            return await self._calendars.look(link, now)
+
+    def _log_unread(self, what: str, error: Exception) -> None:
+        """Without its text, which can quote the event or the calendar's ID."""
+        expected = isinstance(error, CalendarClosed) or may_answer_later(error)
+        status = f" {error.status_code}" if isinstance(error, HttpError) else ""
+        level = logging.WARNING if expected else logging.ERROR
+        logger.log(level, "%s: no event was read: %s%s", what, type(error).__name__, status)
+
+    async def _next_step(
+        self,
+        schedule: Schedule,
+        link: EventLink,
+        linked: Linked | None,
+        closed: bool,
+        now: datetime,
+    ) -> Step:
+        if link.snooze_of:
+            original = await self._find(link.snooze_of)
+            events = linked.events if linked else None
+            known = original.event if original else None
+            return after_snooze(link, events, schedule.next_at, now, self._zone, known)
+        if linked is None:
+            return without_look(link, now, self._zone, closed)
+        return after_look(link, linked.events, now, self._zone, linked.series)
+
+    async def _tell_step(
+        self, schedule: Schedule, step: Step, linked: Linked | None, now: datetime
+    ) -> None:
+        """Raises only if nothing was sent, so that nothing is sent twice."""
+        buttons = None
+        if step.sent:
+            events, series = (linked.events, linked.series) if linked else ([], [])
+            event = next((each for each in events if each.id == step.sent[0]), None)
+            one = one_of(step.link or schedule.event, event, self._zone, series)
+            one = replace(one, snooze_of=schedule.event.snooze_of or schedule.id)
+            buttons = await self._buttons(replace(schedule, event=one), [], now)
+        first, *others = step.texts
+        await self._announce(schedule, now, first, buttons)
+        for text in others:
+            try:
+                await self._announce(schedule, now, text)
+            except TelegramError as error:
+                logger.warning("Schedule %s was partly delivered: %s", schedule.id, error)
+                await self._store.save_reply(Reply(f"event:{uuid4().hex}", text, now, now))
+
+    async def _snooze_event(
+        self, notice: Notice, schedule: Schedule, link: EventLink, now: datetime
+    ) -> str:
+        """`schedule` holds the link to the one event that the message was about."""
+        if notice.used or notice.expires_at <= now:
+            return HANDLED
+        events = None
+        try:
+            events = (await self._look(link, now)).events
+        except Exception as error:
+            self._log_unread(f"Snooze {notice.id}", error)
+        original = await self._find(link.snooze_of)
+        known = original.event if original else None
+        found = snooze(link, events, now + SNOOZE, now, self._zone, known)
+        if found is None:
+            raise NotSaved(
+                "I couldn't read the event in Google Calendar. Tap the button to try again."
+            )
+        if isinstance(found, str):
+            claimed = await self._store.claim_notice(notice.id, now)
+            if claimed:
+                await self._finish(claimed)
+            return found if claimed else HANDLED
+        link, until = found
+        copy = replace(
+            schedule, id=f"snooze-{notice.id}", next_at=until, lease_until=None, event=link
+        )
+        claimed = await self._store.claim_notice(notice.id, now, copy)
+        return self._later(until) if claimed else HANDLED
 
     # Cut off work and undelivered replies
 
@@ -459,8 +610,8 @@ class Schedules:
     async def snooze(self, id: str, until: datetime | None = None) -> str:
         """Send a notice's message again, or move a schedule's next run.
 
-        Without `until`, a reminder waits an hour and a sheet check until tomorrow. Raises
-        NotSaved if that failed.
+        Without `until`, a reminder waits an hour and a sheet check until tomorrow. One about an
+        event always waits an hour, or until the event starts. Raises NotSaved if that failed.
         """
         now = self._clock()
         try:
@@ -468,6 +619,8 @@ class Schedules:
             if notice is None:
                 return await self._postpone(id, until, now)
             sent = _schedule_json.validate_json(notice.rows[-1].done_value)
+            if sent.event:
+                return await self._snooze_event(notice, sent, sent.event, now)
             until = until or self._snooze_until(sent, now)
             original = await self._find(notice.schedule_id)
             # A run that isn't in the future is the one just sent, about to be moved or deleted.
@@ -481,6 +634,8 @@ class Schedules:
                     sent, id=f"snooze-{id}", next_at=until, repeat=None, lease_until=None
                 )
                 claimed = await self._store.claim_notice(id, now, copy)
+        except NotSaved:
+            raise
         except Exception as error:
             logger.warning("Snooze %s failed: %s", id, type(error).__name__)
             raise NotSaved("I couldn't save that. Tap the button to try again.") from error
@@ -488,7 +643,8 @@ class Schedules:
 
     async def _postpone(self, schedule_id: str, until: datetime | None, now: datetime) -> str:
         schedule = await self._find(schedule_id)
-        if schedule is None:
+        # The next run of an event reminder is only the next look.
+        if schedule is None or schedule.event:
             return HANDLED
         until = until or self._snooze_until(schedule, now)
         moved = await self._store.update_schedule(schedule_id, next_at=until)
@@ -505,14 +661,6 @@ def _copy_for_snooze(schedule: Schedule) -> NoticeRow:
     """A last row without a file, holding the schedule: a one-off is deleted once sent."""
     copy = _schedule_json.dump_json(schedule).decode()
     return NoticeRow(file_id="", tab="", name="", name_cell="", done_cell="", done_value=copy)
-
-
-def _is_temporary(error: Exception) -> bool:
-    if isinstance(error, HttpError):
-        return error.status_code == 429 or error.status_code >= 500
-    if isinstance(error, GoogleAuthError):
-        return isinstance(error, TransportError) or error.retryable
-    return isinstance(error, OSError | HttpLib2Error)  # OSError includes TimeoutError.
 
 
 def _column(cell: str) -> str:

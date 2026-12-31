@@ -21,6 +21,7 @@ from assistant.calendars import Calendars
 from assistant.config import Settings
 from assistant.creator import Creator
 from assistant.drive import Folder, calendar_service, google_services
+from assistant.event_links import Followers
 from assistant.logs import set_up_logging
 from assistant.prompt import system_prompt
 from assistant.queue import Queue
@@ -60,6 +61,7 @@ def build(env: Mapping[str, str]) -> FastAPI:
         limits.google_call,
         owner.time_zone,
         limits,
+        follow=Followers(store, owner.time_zone, clock),
     )
     creator = Creator(
         lambda: settings.drive_user_token, settings.folder_id, folder, limits.google_call
