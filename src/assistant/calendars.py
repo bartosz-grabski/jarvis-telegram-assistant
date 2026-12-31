@@ -36,6 +36,7 @@ from assistant.events import (
 )
 from assistant.models import PendingEvent
 from assistant.series import (
+    BY_PLAN,
     GUESTS_SPLIT,
     Risks,
     Scope,
@@ -66,8 +67,8 @@ logger = logging.getLogger(__name__)
 type Saved = Literal["saved", "as_wanted", "changed_since", "unknown"]
 # Of a split. both: the new series was made, but the old one wasn't ended. maybe_both: it was made,
 # and whether the old one ended isn't known. unknown: the old one is unchanged, and it isn't known
-# whether the new one was made.
-type SavedPart = Saved | Literal["both", "maybe_both"]
+# whether the new one was made. old_gone: it was made, and someone else deleted the whole old one.
+type SavedPart = Saved | Literal["both", "maybe_both", "old_gone"]
 # What the event shows after a failed try. None: it is still as it was before.
 type Seen = tuple[Saved, Event | None] | None
 # Is given whether an earlier write may have been saved, and then changed by someone else.
@@ -208,14 +209,20 @@ class Calendars:
 
         With `since`, only those that were planned for then or later.
         """
-        planned, cut_off = await self._planned(series, since)
-        found = [
-            event
-            for event in planned
-            if (since is None or self._moment(event) >= since)
-            and changed_alone(event, series, self._zone)
-        ]
+        _, found, cut_off = await self._changed_alone(series, since)
         return found, cut_off
+
+    async def _changed_alone(
+        self, series: Event, since: datetime | None
+    ) -> tuple[list[Event], list[Event], bool]:
+        """Those planned for before `since`, the others, and whether there may be more."""
+        planned, cut_off = await self._planned(series, since)
+        before: list[Event] = []
+        later: list[Event] = []
+        for event in planned:
+            if changed_alone(event, series, self._zone):
+                (before if since and self._moment(event) < since else later).append(event)
+        return before, later, cut_off
 
     async def dates_before(self, event: Event, series: Event) -> int | None:
         """How many dates of a series that ends after a number come before `event`.
@@ -256,14 +263,22 @@ class Calendars:
     async def risks(self, event: Event, series: Event, scope: Scope, body: dict) -> Risks:
         """Of a change or deletion of more than one event. An empty `body` deletes."""
         splits = scope == "following"
-        changed, cut_off = await self.at_risk(series, self._moment(event) if splits else None)
+        split = self._moment(event) if splits else None
+        before, changed, cut_off = await self._changed_alone(series, split)
+        gone_too: list[Event] = []
+        left: list[Event] = []
+        if split:
+            gone_too = [e for e in changed if not e.cancelled and self._order(e) < split]
+            left = [e for e in before if not e.cancelled and self._order(e) >= split]
         with_guests = [event, series, *changed]
         guests = dict.fromkeys(guest for each in with_guests for guest in each.guests)
         # A new text alone leaves them as they are, and so does a deletion.
         loses = bool(body) and (splits or bool(body.keys() & {"start", "end"}))
         return Risks(
             changed=tuple(changed) if loses else (),
-            cut_off=loses and cut_off,
+            gone_too=tuple(gone_too),
+            left=tuple(left),
+            cut_off=(loses or not body) and cut_off,
             extras=bool(body) and splits and any(e.has_extras for e in with_guests),
             guests=tuple(guests),
             more_guests=any(each.more_guests for each in with_guests),
@@ -360,7 +375,7 @@ class Calendars:
             except Exception as error:
                 logger.warning("An old series was not checked: %s", type(error).__name__)
                 return "maybe_both", None
-            return (saved, new) if gone else ("both", None)
+            return ("old_gone" if gone else "both"), None
         return ("maybe_both", None) if ended == "unknown" else (saved, new)
 
     async def delete_scope(self, event: Event, series: Event, scope: Scope, tell: bool) -> Saved:
@@ -398,8 +413,8 @@ class Calendars:
         if request.scope == "this":
             shown = now or event
             return f"{done} {shown.title}, {show_when(shown, self._zone)}.{told}"
-        rest = " The events before stay as they were." if request.scope == "following" else ""
-        return f"{done} {_part(request)}.{rest}{told}"
+        stay = " The events before stay as they were." if request.scope == "following" else ""
+        return f"{done} {_part(request)}.{_by_plan(request) or stay}{told}"
 
     async def _check(self, request: PendingEvent, nothing: str) -> tuple[Event, Event] | str:
         """The event and its series, or itself, just read. A text if it can't be done any more."""
@@ -465,13 +480,13 @@ class Calendars:
             found = "unknown"
         if found == "unchanged":
             return f"{_what(request)} was not {_verb(request)}."
-        if found == "both":
-            return split_result(request.title, _day(request), "both")
+        if found in ("both", "old_gone"):
+            return split_result(request.title, _day(request), found)
         return _as_wanted(request) if found == "done" else unconfirmed(request)
 
     async def _look_after(
         self, request: PendingEvent
-    ) -> Literal["unchanged", "done", "both", "unknown"]:
+    ) -> Literal["unchanged", "done", "both", "old_gone", "unknown"]:
         event, series = await self.find_with_series(request.calendar_id, request.event_id)
         unchanged = event is not None and version(event, series) == request.version
         if _is_split(request):
@@ -479,7 +494,9 @@ class Calendars:
             if new is None:
                 return "unchanged" if unchanged else "unknown"
             old = await self._series_of(request)
-            return "done" if old is None or _has_ended(old, request.split) else "both"
+            if old is None:
+                return "old_gone"
+            return "done" if _has_ended(old, request.split) else "both"
         if unchanged:
             return "unchanged"
         if request.scope != "this":
@@ -646,6 +663,7 @@ def unconfirmed(request: PendingEvent) -> str:
 def _as_wanted(request: PendingEvent) -> str:
     """Without saying who did it, because that isn't known."""
     told = " I couldn't confirm whether the guests were emailed." if request.tell else ""
+    told = _by_plan(request) + told
     if request.action == "delete":
         return f"{_what(request)} is gone from the calendar.{told}"
     return f"The change to {_part(request)} is in the calendar.{told}"
@@ -674,6 +692,10 @@ def _what(request: PendingEvent) -> str:
     """The same for the start of a sentence."""
     part = _part(request)
     return f"The{part.removeprefix('the')}" if request.scope == "all" else part
+
+
+def _by_plan(request: PendingEvent) -> str:
+    return f" {BY_PLAN}" if request.by_plan else ""
 
 
 def _day(request: PendingEvent) -> str:

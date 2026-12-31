@@ -102,6 +102,7 @@ class PendingEvent:
     series_id: str = ""
     split: str = ""  # for "following", the original start of its first event, in local time
     risks: str = ""  # the mark of what the message warned about
+    by_plan: bool = False  # events may have been moved by hand to the other side of the split
 
     @property
     def labels(self) -> tuple[str, str]:

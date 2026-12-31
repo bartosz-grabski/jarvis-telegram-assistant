@@ -422,7 +422,7 @@ class FakeCalendarRequest:
 
 
 class FakeCalendar:
-    """Google Calendar, with series that repeat every day, week or month.
+    """Google Calendar, with series that repeat every day, week, month or year.
 
     As seen on the real service, a moved series gives its occurrences new IDs, and an old ID reads
     as cancelled. Occurrences changed or cancelled by hand then go back to the series, and those
@@ -709,7 +709,12 @@ def _days(first: datetime, rule: dict[str, str]) -> Iterator[date]:
                 on = day.weekday() in (weekdays or [start.weekday()])
                 fits = on and (day - monday).days // 7 % every == 0
             case "MONTHLY":
-                fits = day.day == int(rule.get("BYMONTHDAY", start.day))
+                months = (day.year - start.year) * 12 + day.month - start.month
+                fits = day.day == int(rule.get("BYMONTHDAY", start.day)) and months % every == 0
+            case "YEARLY":
+                month = int(rule.get("BYMONTH", start.month))
+                on = (day.month, day.day) == (month, int(rule.get("BYMONTHDAY", start.day)))
+                fits = on and (day.year - start.year) % every == 0
             case _:
                 raise ValueError(rule["FREQ"])
         if fits:

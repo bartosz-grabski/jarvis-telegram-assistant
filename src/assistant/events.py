@@ -15,6 +15,7 @@ DETAILS = {"summary", "creator", "organizer"}
 FREQUENCIES = {"day": "DAILY", "week": "WEEKLY", "month": "MONTHLY", "year": "YEARLY"}
 WEEKDAY_CODES = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
 LOOKS = ("colorId", "visibility", "transparency")
+USUAL_LOOKS = (None, "default", "opaque")
 USUAL_LENGTH = timedelta(hours=1)
 
 
@@ -45,7 +46,7 @@ class Event:
     own: bool = True
     declined: bool = False
     busy_only: bool = False
-    has_extras: bool = False  # a video link or files
+    extras: tuple[str, ...] = ()  # what identifies its video link and files
     looks: tuple[tuple[str, str], ...] = ()  # those of LOOKS that aren't the usual ones
 
     @property
@@ -55,6 +56,10 @@ class Event:
     @property
     def cancelled(self) -> bool:
         return self.status == "cancelled"
+
+    @property
+    def has_extras(self) -> bool:
+        return bool(self.extras)
 
     @property
     def has_guests(self) -> bool:
@@ -99,9 +104,19 @@ def from_google(calendar_id: str, item: dict) -> Event:
         own=own,
         declined=any(a.get("self") and a.get("responseStatus") == "declined" for a in attendees),
         busy_only=item.get("visibility") == "private" and not DETAILS & item.keys(),
-        has_extras=any(item.get(k) for k in ("hangoutLink", "conferenceData", "attachments")),
-        looks=tuple((name, item[name]) for name in LOOKS if item.get(name)),
+        extras=_extras(item),
+        looks=tuple((name, item[name]) for name in LOOKS if item.get(name) not in USUAL_LOOKS),
     )
+
+
+def _extras(item: dict) -> tuple[str, ...]:
+    """Without what Google may write differently for each occurrence, such as a signature."""
+    found = [item.get("hangoutLink", "")]
+    if meeting := item.get("conferenceData"):
+        found.append(f"meeting {meeting.get('conferenceId', '')}")
+        found += [entry.get("uri", "") for entry in meeting.get("entryPoints", [])]
+    found += [f"file {file.get('fileUrl', '')}" for file in item.get("attachments", [])]
+    return tuple(sorted(filter(None, found)))
 
 
 def _time(value: dict) -> datetime | date:
@@ -381,11 +396,15 @@ def shift_rule(
 
     `start` is the one before the move, in the series' own zone. `shift` is by its clock, and is
     `days` if left out. An end date moves by it, or the last event could be lost or one more added.
+    A series that starts on a day its rule doesn't name can't move: that start decides which weeks,
+    months or years count, and others could count after the move.
     """
     if len(rule) != 1 or not is_rrule(rule[0]):
         return None
     parts = rule_parts(rule[0])
     if parts.keys() & {"BYHOUR", "BYMINUTE", "BYSECOND"}:
+        return None
+    if start is not None and not names_day(rule[0], start):
         return None
     changed = _shift_days(parts, days, start) if days else {}
     if changed is None:
@@ -397,6 +416,32 @@ def shift_rule(
         except ValueError:
             return None
     return (_to_line(parts | changed),)
+
+
+def names_day(line: str, day: datetime | date) -> bool:
+    """Whether a rule allows this day. A part that it leaves out allows every day."""
+    parts = rule_parts(line)
+    last = monthrange(day.year, day.month)[1]
+    try:
+        months = [int(month) for month in parts.get("BYMONTH", str(day.month)).split(",")]
+        days = [int(number) for number in parts.get("BYMONTHDAY", str(day.day)).split(",")]
+        weekdays = [_weekday(code) for code in parts.get("BYDAY", "").split(",") if code]
+    except ValueError:
+        return False
+    if day.month not in months or not {day.day, day.day - last - 1} & set(days):
+        return False
+    # Which one of the month it is, from the start and from the end. In a year it isn't checked.
+    places = {0, (day.day - 1) // 7 + 1, -((last - day.day) // 7 + 1)}
+    in_month = parts.get("FREQ") == "MONTHLY" or "BYMONTH" in parts
+    return not weekdays or any(
+        weekday == day.weekday() and (place in places or not in_month)
+        for place, weekday in weekdays
+    )
+
+
+def _weekday(code: str) -> tuple[int, int]:
+    """For example (2, 1) for 2TU. 0 is every one."""
+    return int(code[:-2] or 0), WEEKDAY_CODES.index(code[-2:])
 
 
 def _shift_until(until: str, days: int, shift: timedelta, zone: tzinfo) -> str:

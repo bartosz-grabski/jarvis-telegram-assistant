@@ -115,9 +115,18 @@ def test_the_organiser_is_named_only_if_it_is_someone_else():
     assert (own.organiser, own.own) == ("", True)
 
 
-@pytest.mark.parametrize("extra", ["hangoutLink", "conferenceData", "attachments"])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"hangoutLink": "https://meet.example.com/x"},
+        {"conferenceData": {"conferenceId": "x", "signature": "changes"}},
+        {"conferenceData": {}, "attachments": [{"fileUrl": "https://files.example.com/1"}]},
+        {"attachments": [{"title": "Notes"}]},
+    ],
+)
 def test_a_video_link_or_file_is_noted(extra):
-    assert timed(**{extra: "something"}).has_extras
+    assert timed(**extra).has_extras
+    assert "changes" not in str(timed(**extra).extras)
     assert not timed().has_extras
 
 
@@ -458,3 +467,44 @@ def test_the_rest_of_a_series_has_the_events_that_are_left():
     )
     for rule in ("FREQ=WEEKLY", "FREQ=WEEKLY;UNTIL=20270131"):
         assert rest_of(rrule(rule), 2) == rrule(rule)
+
+
+@pytest.mark.parametrize("days", [0, 1, -1])
+@pytest.mark.parametrize("every", ["", "INTERVAL=2;"])
+@pytest.mark.parametrize(
+    ("rule", "on", "off"),
+    [
+        ("FREQ=WEEKLY;{}BYDAY=MO", date(2027, 1, 4), date(2027, 1, 3)),
+        ("FREQ=DAILY;{}BYDAY=MO,TU", date(2027, 1, 5), date(2027, 1, 6)),
+        ("FREQ=MONTHLY;{}BYMONTHDAY=5", date(2027, 1, 5), date(2027, 1, 10)),
+        ("FREQ=YEARLY;{}BYMONTH=3;BYMONTHDAY=5", date(2027, 3, 5), date(2027, 1, 5)),
+        ("FREQ=YEARLY;{}BYMONTH=3", date(2027, 3, 5), date(2027, 1, 5)),
+    ],
+)
+def test_a_series_that_starts_on_another_day_than_its_rule_names_is_not_moved(
+    rule, on, off, every, days
+):
+    """Its first start decides which weeks, months or years count."""
+    given = rrule(rule.format(every))
+    assert shift_rule(given, days, on) is not None
+    assert shift_rule(given, days, off) is None
+
+
+@pytest.mark.parametrize(
+    ("rule", "start", "fits"),
+    [
+        ("FREQ=MONTHLY;BYDAY=2TU", date(2027, 1, 12), True),
+        ("FREQ=MONTHLY;BYDAY=2TU", date(2027, 1, 5), False),
+        ("FREQ=MONTHLY;BYDAY=-1FR", date(2027, 1, 29), True),
+        ("FREQ=MONTHLY;BYDAY=-1FR", date(2027, 1, 22), False),
+        ("FREQ=MONTHLY;BYMONTHDAY=-1", date(2027, 1, 31), True),
+        ("FREQ=MONTHLY;BYMONTHDAY=-1", date(2027, 1, 30), False),
+    ],
+)
+def test_another_time_on_the_same_day_also_needs_a_start_that_the_rule_names(rule, start, fits):
+    assert (shift_rule(rrule(rule), 0, start) is not None) == fits
+
+
+def test_usual_looks_count_as_none():
+    assert timed(visibility="default", transparency="opaque") == timed()
+    assert timed(colorId="5").looks == (("colorId", "5"),)

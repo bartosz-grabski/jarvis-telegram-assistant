@@ -288,7 +288,7 @@ async def test_a_move_lists_what_was_changed_by_hand(world):
     assert lines[0] == "- 2027-01-04 14:00, cancelled"
     assert lines[1] == "- 2027-01-05 18:00-19:00, moved from 2027-01-05 14:00"
     assert len(lines) == 6 and lines[-1] == "- and 2 more"
-    assert "may be more" not in text and "email" not in text
+    assert "too long" not in text and "email" not in text
     await world.tap()
     assert world.starts() == [f"01-{day:02} 15:00" for day in range(4, 14)]
 
@@ -697,3 +697,169 @@ async def test_a_waiting_request_holds_no_guest_or_id_in_its_message(world):
     assert "calendar 1" in text and WORK not in text
     request = await world.claim()
     assert WORK not in request.risks and request.expires_at == NOW + timedelta(hours=24)
+
+
+# A first start that the rule doesn't name
+
+
+@pytest.mark.parametrize("scope", ["following", "all"])
+@pytest.mark.parametrize(
+    ("rule", "start", "id", "new", "before", "after"),
+    [
+        (
+            "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO;COUNT=4", "2027-01-03",
+            "s_20270125T130000Z", "2027-01-26", ["01-11"], ["01-26", "02-09", "02-23"],
+        ),
+        (
+            "FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=5;COUNT=3", "2027-01-10",
+            "s_20270505T120000Z", "2027-05-06", ["03-05"], ["05-06", "07-06"],
+        ),
+        (
+            "FREQ=YEARLY;INTERVAL=2;BYMONTH=1;BYMONTHDAY=5;COUNT=3", "2027-02-10",
+            "s_20310105T130000Z", "2031-01-06", ["01-05"], ["01-06", "01-06"],
+        ),
+    ],
+)  # fmt: skip
+async def test_a_first_start_that_the_rule_does_not_name(
+    world, scope, rule, start, id, new, before, after
+):
+    """Moved as a whole, its weeks, months or years would change. A split keeps them."""
+    world.add(rule)
+    for key, hour in (("start", 14), ("end", 15)):
+        world.series()["s"][key]["dateTime"] = f"{start}T{hour}:00:00+01:00"
+    if scope == "all":
+        said = await world.refused("change_event", id, scope, start=f"{new}T14:00")
+        assert "Google Calendar" in said
+        return
+    await world.change(id, scope, start=f"{new}T14:00")
+    assert [at[:5] for at in world.starts()] == before
+    assert [at[:5] for at in world.starts(world.new()["id"])] == after
+
+
+async def test_a_split_on_a_day_that_the_rule_does_not_name_is_refused(world):
+    world.add()
+    odd = world.google._find(THIRD)
+    planned = {"dateTime": "2027-01-19T14:00:00+01:00", "timeZone": "Europe/Warsaw"}
+    world.google.moved[THIRD] = odd | {"originalStartTime": planned, "start": planned}
+    said = await world.refused("change_event", THIRD, "following", title="Course")
+    assert "split" in said and "Google Calendar" in said
+
+
+# Details of a single occurrence
+
+
+@pytest.mark.parametrize("scope", ["following", "all"])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"attachments": [{"fileUrl": "https://files.example.com/1"}]},
+        {"hangoutLink": "https://meet.example.com/own"},
+        {"colorId": "5"},
+        {"transparency": "transparent"},
+    ],
+)
+@pytest.mark.parametrize("link", [{}, {"hangoutLink": "https://meet.example.com/x"}])
+async def test_a_link_file_or_colour_of_one_occurrence_is_listed(world, scope, fields, link):
+    world.add(**link)
+    world.edit(FOURTH, **fields)
+    text = await world.ask("change_event", THIRD, scope, start="2027-01-18T15:00")
+    lines = [line for line in text.splitlines() if line.startswith("- ")]
+    assert lines == ["- 2027-01-25 14:00-15:00, with its own details"]
+    world.edit(FOURTH, **fields | {"colorId": "7"})
+    assert "changed since" in await world.tap()
+
+
+async def test_a_video_link_of_the_whole_series_marks_no_occurrence(world):
+    meeting = {"conferenceId": "x", "entryPoints": [{"uri": "https://meet.example.com/x"}]}
+    world.add(hangoutLink="https://meet.example.com/x", conferenceData=meeting)
+    await world.change(SECOND, "all", start="2027-01-11T15:00")
+
+
+# Events moved by hand to the other side of a split
+
+
+def move_across(world: World) -> None:
+    world.move(FOURTH, "2027-01-05T14:00", "2027-01-05T15:00")
+    world.move(SECOND, "2027-01-27T14:00", "2027-01-27T15:00")
+
+
+BY_PLAN = "This goes by the dates that events were planned for, not those they were moved to."
+
+
+async def test_a_deletion_lists_events_on_the_other_side_of_the_split(world):
+    world.add()
+    move_across(world)
+    text = await world.ask("delete_event", THIRD, "following")
+    assert text.splitlines()[1:] == [
+        "Class, from 2027-01-18 14:00-15:00",
+        "These are now dated before that, but go too:",
+        "- 2027-01-05 14:00-15:00, moved from 2027-01-25 14:00",
+        "These are now dated after that, but stay as they are:",
+        "- 2027-01-27 14:00-15:00, moved from 2027-01-11 14:00",
+    ]
+    request = await world.claim()
+    said = await world.calendars.carry_out(request)
+    assert said == f"Deleted Class from 2027-01-18 on. {BY_PLAN}"
+    assert world.starts() == ["01-04 14:00", "01-27 14:00"]
+    assert (await world.calendars.outcome(request)).endswith(
+        f"is gone from the calendar. {BY_PLAN}"
+    )
+
+
+@pytest.mark.parametrize("id", [SECOND, FOURTH])
+async def test_a_deletion_stops_if_an_event_crossed_the_split_since(world, id):
+    world.add()
+    await world.ask("delete_event", THIRD, "following")
+    day = "2027-01-27" if id == SECOND else "2027-01-05"
+    world.move(id, f"{day}T14:00", f"{day}T15:00")
+    said = await world.tap()
+    assert "changed since" in said and "Nothing was deleted" in said
+    assert world.google.writes == []
+
+
+async def test_an_event_moved_past_a_split_stays_and_needs_a_tap_to_change(world):
+    world.add()
+    world.move(SECOND, "2027-01-27T14:00", "2027-01-27T15:00")
+    text = await world.ask("change_event", THIRD, "following", title="Course")
+    assert "These are now dated after that, but stay as they are:" in text
+    assert "- 2027-01-27 14:00-15:00, moved from 2027-01-11 14:00" in text
+    assert "one by one" not in text  # That one loses nothing.
+    assert await world.tap() == f"Changed Class from 2027-01-18 on. {BY_PLAN}"
+
+
+async def test_a_change_puts_an_event_moved_before_the_split_back(world):
+    world.add()
+    world.move(FOURTH, "2027-01-05T14:00", "2027-01-05T15:00")
+    text = await world.ask("change_event", THIRD, "following", title="Course")
+    assert text.count("- 2027-01-05 14:00-15:00, moved from 2027-01-25 14:00") == 1
+    assert await world.tap() == f"Changed Class from 2027-01-18 on. {BY_PLAN}"
+    assert world.starts(world.new()["id"]) == ["01-18 14:00", "01-25 14:00"]
+
+
+@pytest.mark.parametrize("scope", ["following", "all"])
+async def test_a_deletion_says_if_the_series_is_too_long_to_check(scope):
+    world = World(calendar_events=1)
+    world.add()
+    text = await world.ask("delete_event", SECOND, scope)
+    assert "too long to check" in text and "guests" in text and "changed by hand" in text
+    said = await world.tap()
+    assert "The events before stay" not in said
+
+
+# The old series deleted by someone else
+
+
+@pytest.mark.parametrize("tapped", [False, True])
+async def test_an_old_series_deleted_during_the_split_is_said_to_be_gone(world, tapped):
+    world.add(**({"hangoutLink": "x"} if tapped else {}))
+    world.google.before["patch"] = [lambda: world.series().pop("s")]
+    if tapped:
+        await world.ask("change_event", THIRD, "following", title="Course")
+        request = await world.claim()
+        said = await world.calendars.carry_out(request)
+        assert await world.calendars.outcome(request) == said
+    else:
+        said = (await world.call("change_event", THIRD, "following", title="Course")).content
+        assert "gone" in (await world.actions())[0]
+    assert "the old one is gone" in said and "stay" not in said
+    assert "events before 2027-01-18" in said

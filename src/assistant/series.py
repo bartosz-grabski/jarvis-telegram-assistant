@@ -15,6 +15,7 @@ from assistant.events import (
     NO_TITLE,
     Event,
     is_rrule,
+    names_day,
     original_start,
     rest_of,
     shift_rule,
@@ -38,6 +39,7 @@ GUESTS_SPLIT = (
     f"the guests to it. {ELSEWHERE} I can change this one event or all of them."
 )
 NO_UNDO = "This includes past events, and there is no undo."
+BY_PLAN = "This goes by the dates that events were planned for, not those they were moved to."
 NOT_COPIED = "Notifications set in Google Calendar aren't copied to the new part."
 
 
@@ -46,7 +48,10 @@ class Risks:
     """What happens beyond the request itself. Shown before a tap, and compared after it."""
 
     changed: tuple[Event, ...] = ()  # one by one, so that they lose that
-    cut_off: bool = False  # there may be more of them
+    # Moved by hand to the other side of a split, which goes by the dates they were planned for:
+    gone_too: tuple[Event, ...] = ()  # to before it
+    left: tuple[Event, ...] = ()  # to after it
+    cut_off: bool = False  # there may be more of all this
     extras: bool = False  # a video link or files that a new series won't have
     guests: tuple[str, ...] = ()
     more_guests: bool = False
@@ -56,17 +61,26 @@ class Risks:
         return bool(self.guests or self.more_guests)
 
     @property
+    def by_plan(self) -> bool:
+        """Whether a split has, or may have, events that are now on its other side."""
+        return bool(self.gone_too or self.left or self.cut_off)
+
+    @property
     def need_a_tap(self) -> bool:
         return self != Risks()
 
     @property
     def mark(self) -> str:
         """Differs if anything does. A hash, because it is stored and guests have addresses."""
-        changed = sorted(
-            [e.id, e.status, str(e.start), str(e.end), e.title, e.place, e.description]
-            for e in self.changed
-        )
-        about = [changed, self.cut_off, self.extras, sorted(self.guests), self.more_guests]
+        events = [
+            sorted(
+                [e.id, e.status, str(e.start), str(e.end), e.title, e.place, e.description]
+                + [str(e.looks), str(e.extras)]
+                for e in group
+            )
+            for group in (self.changed, self.gone_too, self.left)
+        ]
+        about = [events, self.cut_off, self.extras, sorted(self.guests), self.more_guests]
         return hashlib.sha256(json.dumps(about).encode()).hexdigest()[:16]
 
 
@@ -99,9 +113,20 @@ def changed_alone(event: Event, series: Event, zone: ZoneInfo) -> bool:
         series, own
     ):
         return True
-    return (event.title, event.place, event.description, set(event.guests), event.more_guests) != (
-        series.title, series.place, series.description, set(series.guests), series.more_guests
-    )  # fmt: skip
+    return _details(event) != _details(series)
+
+
+def _details(event: Event) -> tuple:
+    return (
+        event.title,
+        event.place,
+        event.description,
+        event.status,
+        event.looks,
+        event.extras,  # the same for every occurrence if they come from the series
+        set(event.guests),
+        event.more_guests,
+    )
 
 
 def is_planned(event: Event, series: Event) -> bool:
@@ -157,6 +182,8 @@ def change_body(
         raise ValueError("The series already has that time.")
 
     first = _clock(planned if splits else series.start, own)
+    if splits and not names_day(series.rule[0], first):
+        raise ValueError(CANNOT_SPLIT)  # Other weeks, months or years could count from there.
     rule = rest_of(series.rule, used) if splits else series.rule
     if shift:
         moved = shift_rule(rule, (_day(now) - _day(was)).days, _at(first, own), shift)
@@ -260,18 +287,29 @@ def warnings(risks: Risks, zone: ZoneInfo) -> list[str]:
     lines = []
     if risks.changed:
         lines.append(
-            "These were changed or cancelled one by one. They can lose their own time and text, "
+            "These were changed or cancelled one by one. They can lose their own time and details, "
             "and cancelled ones can come back:"
         )
-        lines += [f"- {_show_changed(event, zone)}" for event in risks.changed[:LISTED]]
-        if len(risks.changed) > LISTED:
-            lines.append(f"- and {len(risks.changed) - LISTED} more")
+        lines += _list(risks.changed, zone)
+    elif risks.gone_too:  # Otherwise they are among the changed ones.
+        lines += ["These are now dated before that, but go too:", *_list(risks.gone_too, zone)]
+    if risks.left:
+        lines.append("These are now dated after that, but stay as they are:")
+        lines += _list(risks.left, zone)
     if risks.cut_off:
-        more = "more" if risks.changed else "events that were changed or cancelled one by one"
-        lines.append(f"The series is too long to check, so there may be {more}.")
+        lines.append(
+            "The series is too long to check all of it, so there may be guests, or events changed "
+            "by hand, that aren't shown."
+        )
     if risks.extras:
         lines.append("The new part won't have the video link or files.")
     return lines
+
+
+def _list(events: Sequence[Event], zone: ZoneInfo) -> list[str]:
+    lines = [f"- {_show_changed(event, zone)}" for event in events[:LISTED]]
+    more = len(events) - LISTED
+    return [*lines, f"- and {more} more"] if more > 0 else lines
 
 
 def _show_changed(event: Event, zone: ZoneInfo) -> str:
@@ -299,6 +337,11 @@ def split_result(title: str, day: str, saved: str) -> str:
         return (
             f"{made} the old one wasn't ended. Both are in the calendar from {day}. Please delete "
             f"the old one from {day} on."
+        )
+    if saved == "old_gone":
+        return (
+            f"The new series {title} from {day} on was made. In the meantime the old one is gone "
+            f"from the calendar, so the events before {day} are gone too."
         )
     return (
         f"{made} I couldn't confirm that the old one was ended. Both may be in the calendar from "

@@ -74,7 +74,7 @@ def event_request(id: str, expires_at: datetime = LATER) -> PendingEvent:
     body = {"summary": "Przegląd", "start": {"dateTime": "2027-01-04T14:00:00", "date": None}}
     return PendingEvent(
         id, "change", "following", "c1", "e1", "v1", "Review", body, True, expires_at,
-        series_id="s1", split="2027-01-18T14:00:00+01:00", risks="m1",
+        series_id="s1", split="2027-01-18T14:00:00+01:00", risks="m1", by_plan=True,
     )  # fmt: skip
 
 

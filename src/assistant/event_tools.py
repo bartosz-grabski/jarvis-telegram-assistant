@@ -348,6 +348,7 @@ async def _delete_event(args: DeleteEvent, ctx: ToolContext) -> ToolOutcome:
         lines = [show_part(series, event, scope, zone)]
         lines += [NO_UNDO] if scope == "all" else []
         risks = await calendars.risks(event, series, scope, {})
+        lines += warnings(risks, zone)
     await _ask(ctx, args, "delete", scope, event, series, lines, {}, risks)
     return ToolOutcome("Not deleted yet. The user now has the event with Delete and Keep buttons.")
 
@@ -380,6 +381,7 @@ async def _ask(
         series_id=series.id if several else "",
         split=split_at(event, ctx.owner.time_zone) if scope == "following" else "",
         risks=risks.mark if several else "",
+        by_plan=scope == "following" and risks.by_plan,
     )
     await ctx.store.save_event_request(request)
     name = await calendars.name(event.calendar_id)
