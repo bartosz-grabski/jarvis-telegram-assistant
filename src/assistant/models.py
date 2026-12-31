@@ -95,6 +95,8 @@ class PendingEvent:
     expires_at: datetime
     status: RequestStatus = "waiting"
     claimed_at: datetime | None = None
+    # Telegram's IDs of taps that did nothing. It can deliver one again, which must not count.
+    failed_taps: list[str] = field(default_factory=list)
 
     @property
     def labels(self) -> tuple[str, str]:

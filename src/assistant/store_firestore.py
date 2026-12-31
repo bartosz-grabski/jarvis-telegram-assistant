@@ -109,13 +109,14 @@ class FirestoreStore:
         now: datetime,
         finished: bool = False,
         copy: Schedule | None = None,
+        tap: str = "",
     ) -> T | None:
         ref = self._db.collection(CLAIMED_IN[cls]).document(id)
 
         @async_transactional
         async def claim(tx: AsyncTransaction) -> T | None:
             doc = await _read(ref, tx)
-            update = claim_update(doc, field, free, taken, now, finished)
+            update = claim_update(doc, field, free, taken, now, finished, tap)
             if update is None:
                 return None
             tx.update(ref, update)
@@ -299,11 +300,13 @@ class FirestoreStore:
         await self._save("pending_events", request)
 
     async def claim_event_request(
-        self, id: str, to: Decision, now: datetime
+        self, id: str, to: Decision, now: datetime, tap: str = ""
     ) -> PendingEvent | None:
-        return await self._claim(
-            PendingEvent, id, "status", "waiting", to, now, finished=to == "cancelled"
-        )
+        finished = to == "cancelled"
+        return await self._claim(PendingEvent, id, "status", "waiting", to, now, finished, tap=tap)
+
+    async def get_event_request(self, id: str) -> PendingEvent | None:
+        return await self._get("pending_events", PendingEvent, id)
 
     async def save_prompt(self, prompt: Prompt) -> None:
         await self._save("prompts", prompt)

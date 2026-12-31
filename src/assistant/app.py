@@ -273,27 +273,32 @@ class Chat:
         columns = ", ".join(request.headers)
         return Answer(f"What should I change in the new sheet {request.name} ({columns})?")
 
-    async def _carry_out(self, id: str, _: Incoming) -> Answer:
+    async def _carry_out(self, id: str, incoming: Incoming) -> Answer:
         """Confirm and Delete."""
-        request = await self._store.claim_event_request(id, "approved", self._clock())
+        tap = incoming.callback_id or ""
+        request = await self._store.claim_event_request(id, "approved", self._clock(), tap)
         if request is None:
-            return Answer(popup=EXPIRED)
+            # After a failed tap that Telegram delivers again, the buttons must still work.
+            known = await self._store.get_event_request(id)
+            repeated = known is not None and tap in known.failed_taps
+            return Answer(popup=EXPIRED, keep_buttons=repeated)
         # If this never ends, /tick finds the unfinished claim and tells the user.
         try:
             answer = Answer(await self._calendars.carry_out(request))
         except TryAgain as error:
-            answer = await self._not_carried_out(request, str(error))
+            answer = await self._not_carried_out(request, tap, str(error))
         except Exception as error:
             log.warning("Button %s failed: %s", id, type(error).__name__)
             answer = Answer(unconfirmed(request))
         await self._finish(request)
         return answer
 
-    async def _not_carried_out(self, request: PendingEvent, reason: str) -> Answer:
+    async def _not_carried_out(self, request: PendingEvent, tap: str, reason: str) -> Answer:
         """Nothing was sent, so the button can work again, until the same time as before."""
+        failed = [*request.failed_taps, tap]
         try:
             await self._store.save_event_request(
-                replace(request, status="waiting", claimed_at=None)
+                replace(request, status="waiting", claimed_at=None, failed_taps=failed)
             )
         except Exception as error:
             log.warning("Button %s was not put back: %s", request.id, type(error).__name__)

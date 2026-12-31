@@ -118,7 +118,7 @@ Two things wait for a tap on a button:
 - **Deleting an event.** Jarvis shows its title, time and calendar, with **Delete** and **Keep**.
 - **Changing an event with guests.** Jarvis shows the old and new values and who will be emailed, with **Confirm** and **Cancel**.
 
-Until you tap, nothing changes and nobody is emailed. Then Jarvis reads the event again, and does nothing if it changed since the message. If the event has guests, it asks Google to email all of them, also about a deletion. An event whose only guest is you counts as having none. If Google is busy and nothing was sent, you can tap the button again.
+Until you tap, nothing changes and nobody is emailed. Then Jarvis reads the event again, and does nothing if it changed since the message. If the event has guests, it asks Google to email all of them, also about a deletion, and says so if it can't confirm that. An event whose only guest is you counts as having none. If Google is busy and nothing was sent, you can tap the button again.
 
 **Try it:** "What's my schedule for today?", "Am I free on Friday afternoon?", "Who is coming to the review?", "Add the dentist on Friday at 14:00", "Move the dentist to 15:00", "Yoga every Monday at 18:00 until June", "Delete the dentist on Friday"
 

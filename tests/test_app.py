@@ -168,10 +168,10 @@ class World:
         } | changes
         return {"update_id": next(self.updates), "message": message}
 
-    async def tap(self, data: str, user: int = OWNER) -> int:
+    async def tap(self, data: str, user: int = OWNER, id: str = "tap") -> int:
         chat = {"id": user, "type": "private"}
         query = {
-            "id": "tap",
+            "id": id,
             "from": {"id": user},
             "data": data,
             "message": {"message_id": 7, "date": 0, "chat": chat},
@@ -675,7 +675,25 @@ async def test_an_event_button_works_again_after_a_temporary_failure(world, acti
     assert world.telegram.cleared == [] and world.google.writes == []
     assert await world.store.unfinished_claims(world.clock(), 0) == []
 
-    await world.tap(f"{label.lower()}:e")
+    await world.tap(f"{label.lower()}:e", id="second")
+    assert len(world.google.writes) == 1 and world.telegram.cleared == [7]
+
+
+@pytest.mark.parametrize(("action", "name"), [("delete", "delete"), ("change", "confirm")])
+async def test_a_failed_tap_that_is_delivered_again_does_nothing(world, action, name):
+    """The owner has read that nothing was done, and that the button still works."""
+    await event_request(world, action, guests=True)
+    for id in ("first", "second"):
+        world.google.errors = [TimeoutError()]
+        await world.tap(f"{name}:e", id=id)
+    before = len(world.telegram.texts)
+    for id in ("first", "second"):
+        await world.tap(f"{name}:e", id=id)
+        assert world.telegram.answered[-1].startswith(EXPIRED)
+    assert world.google.writes == [] and world.telegram.cleared == []
+    assert len(world.telegram.texts) == before
+
+    await world.tap(f"{name}:e", id="third")
     assert len(world.google.writes) == 1 and world.telegram.cleared == [7]
 
 
@@ -684,7 +702,7 @@ async def test_a_temporary_failure_does_not_make_the_button_last_longer(world):
     world.google.errors = [TimeoutError()]
     await world.tap("delete:e")
     world.clock.now = NOW + timedelta(hours=24, minutes=1)
-    await world.tap("delete:e")
+    await world.tap("delete:e", id="second")
     assert world.google.writes == [] and world.telegram.answered[-1].startswith(EXPIRED)
 
 

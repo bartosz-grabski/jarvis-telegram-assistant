@@ -47,9 +47,11 @@ SERVICE_OFF = "The Google Calendar service isn't switched on in the bot's projec
 logger = logging.getLogger(__name__)
 
 
+# saved: Google accepted our write.
+# as_wanted: it didn't, but the event is as asked. Our write or someone else may have done that.
 # changed_since: nothing was saved, because the event is no longer as it was read.
 # unknown: it may have been saved, and that couldn't be checked.
-type Saved = Literal["saved", "changed_since", "unknown"]
+type Saved = Literal["saved", "as_wanted", "changed_since", "unknown"]
 # What the event shows after a failed try. None: it is still as it was before.
 type Seen = tuple[Saved, Event | None] | None
 # Is given whether an earlier write may have been saved, and then changed by someone else.
@@ -208,7 +210,7 @@ class Calendars:
         async def look(in_doubt: bool) -> Seen:
             now = await self.find(id, event.id)
             if now and has_values(now, body):
-                return "saved", now
+                return "as_wanted", now
             if now and now.etag == event.etag:
                 return None
             return "unknown" if in_doubt else "changed_since", None
@@ -216,7 +218,7 @@ class Calendars:
         return await self._write(id, request, look)
 
     async def delete(self, event: Event, tell: bool = False) -> Saved:
-        """`tell` makes Google email the guests. `saved` also if the event was already gone."""
+        """`tell` makes Google email the guests. `as_wanted` also if the event was already gone."""
         id = self.require(event.calendar_id)
 
         def request() -> Any:
@@ -230,7 +232,7 @@ class Calendars:
         async def look(in_doubt: bool) -> Seen:
             now = await self.find(id, event.id)
             if now is None:
-                return "saved", None
+                return "as_wanted", None
             if now.etag == event.etag:
                 return None
             return "unknown" if in_doubt else "changed_since", None
@@ -243,6 +245,8 @@ class Calendars:
     async def carry_out(self, request: PendingEvent) -> str:
         """Do it if the event is still as it was shown. Raises TryAgain if nothing was sent."""
         nothing = f"Nothing was {_verb(request)}."
+        if request.scope != "this":
+            return f"I can change or delete only one event of a series at a time. {nothing}"
         try:
             event, series = await self.find_with_series(request.calendar_id, request.event_id)
         except CalendarClosed as error:
@@ -263,7 +267,7 @@ class Calendars:
         except CalendarClosed as error:
             return f"{error} {nothing}"
         except HttpError as error:
-            logger.warning("Button %s was refused: %s", request.id, type(error).__name__)
+            logger.warning("Button %s was refused: HttpError %d", request.id, error.status_code)
             if _is_busy(error) or _has_reason(error, USED_UP):
                 why = "Google Calendar is getting too many requests."
                 raise TryAgain(f"{why} {nothing}") from None
@@ -272,6 +276,8 @@ class Calendars:
             return _changed_since(request, nothing)
         if saved == "unknown":
             return unconfirmed(request)
+        if saved == "as_wanted":
+            return _as_wanted(request)
         shown = now or event
         # Not that they were emailed, because Google doesn't say.
         told = " I asked Google to email the guests." if request.tell else ""
@@ -298,7 +304,7 @@ class Calendars:
             done = False
         if not done:
             return unconfirmed(request)
-        return f"{request.title} was {_verb(request)}.{_maybe_told(request)}"
+        return _as_wanted(request)
 
     async def _insert(self, event_id: str, body: dict) -> tuple[Saved, Event | None]:
         """`changed_since` means that the ID belongs to a deleted event."""
@@ -445,16 +451,21 @@ class Calendars:
 
 
 def unconfirmed(request: PendingEvent) -> str:
+    told = " The guests may have been emailed." if request.tell else ""
     what = f"{request.title} was {_verb(request)}"
-    return f"I couldn't confirm whether {what}.{_maybe_told(request)} Please check the calendar."
+    return f"I couldn't confirm whether {what}.{told} Please check the calendar."
+
+
+def _as_wanted(request: PendingEvent) -> str:
+    """Without saying who did it, because that isn't known."""
+    told = " I couldn't confirm whether the guests were emailed." if request.tell else ""
+    if request.action == "delete":
+        return f"{request.title} is gone from the calendar.{told}"
+    return f"The change to {request.title} is in the calendar.{told}"
 
 
 def _verb(request: PendingEvent) -> str:
     return "deleted" if request.action == "delete" else "changed"
-
-
-def _maybe_told(request: PendingEvent) -> str:
-    return " The guests may have been emailed." if request.tell else ""
 
 
 def _changed_since(request: PendingEvent, nothing: str) -> str:

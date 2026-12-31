@@ -120,9 +120,12 @@ class Store(Protocol):
     async def save_event_request(self, request: PendingEvent) -> None: ...
 
     async def claim_event_request(
-        self, id: str, to: Decision, now: datetime
+        self, id: str, to: Decision, now: datetime, tap: str = ""
     ) -> PendingEvent | None:
-        """None unless waiting and unexpired."""
+        """None unless waiting and unexpired. Also None if `tap` is one of its failed ones."""
+
+    async def get_event_request(self, id: str) -> PendingEvent | None:
+        """Used and expired ones too."""
 
     async def save_prompt(self, prompt: Prompt) -> None: ...
 
@@ -230,10 +233,21 @@ def is_current(doc: Doc | None, prompt_version: str, now: datetime, idle_hours: 
 
 
 def claim_update(
-    doc: Doc | None, field: str, free: Any, taken: Any, now: datetime, finished: bool
+    doc: Doc | None,
+    field: str,
+    free: Any,
+    taken: Any,
+    now: datetime,
+    finished: bool,
+    tap: str = "",
 ) -> Doc | None:
-    """The change that claims a one-time record, or None if it is used or expired."""
+    """The change that claims a one-time record, or None if it is used or expired.
+
+    Also None if `tap` already failed for this record.
+    """
     if doc is None or doc[field] != free or doc["expires_at"] <= now:
+        return None
+    if tap and tap in doc.get("failed_taps", []):
         return None
     return {field: taken, "claimed_at": None if finished else now.astimezone(UTC)}
 
@@ -338,9 +352,10 @@ class MemoryStore:
         taken: Any,
         now: datetime,
         finished: bool = False,
+        tap: str = "",
     ) -> T | None:
         doc = self._docs[CLAIMED_IN[cls]].get(id)
-        update = claim_update(doc, field, free, taken, now, finished)
+        update = claim_update(doc, field, free, taken, now, finished, tap)
         if update is None:
             return None
         doc.update(update)
@@ -474,11 +489,13 @@ class MemoryStore:
         self._save("pending_events", request)
 
     async def claim_event_request(
-        self, id: str, to: Decision, now: datetime
+        self, id: str, to: Decision, now: datetime, tap: str = ""
     ) -> PendingEvent | None:
-        return self._claim(
-            PendingEvent, id, "status", "waiting", to, now, finished=to == "cancelled"
-        )
+        finished = to == "cancelled"
+        return self._claim(PendingEvent, id, "status", "waiting", to, now, finished, tap)
+
+    async def get_event_request(self, id: str) -> PendingEvent | None:
+        return self._get("pending_events", PendingEvent, id)
 
     async def save_prompt(self, prompt: Prompt) -> None:
         self._save("prompts", prompt)

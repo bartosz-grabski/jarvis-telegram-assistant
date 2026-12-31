@@ -491,7 +491,7 @@ async def test_an_event_deleted_since_is_reported(calendars, google, name):
     add(google, "e", "14:00", "15:00")
     event = await found(calendars, google)
     del google.events_by_id["e"]
-    expected = "saved" if name == "delete" else "changed_since"
+    expected = "as_wanted" if name == "delete" else "changed_since"
     assert await write(calendars, name, event) == expected
     google.calendar_error[HOME] = 404
     with pytest.raises(CalendarClosed):
@@ -512,7 +512,7 @@ async def test_a_write_that_was_sent_twice_is_recognised(calendars, google, name
     add(google, "e", "14:00", "15:00")
     event = await found(calendars, google)
     google.before[name] = [lambda: carry_out(google, name)]
-    assert await write(calendars, name, event) == "saved"
+    assert await write(calendars, name, event) == "as_wanted"
     assert names(google).count(name) == 1
 
 
@@ -539,7 +539,7 @@ async def test_a_write_saved_without_an_answer_is_not_repeated(calendars, google
     add(google, "e", "14:00", "15:00")
     event = await found(calendars, google)
     google.after[name] = [error]
-    assert await write(calendars, name, event) == "saved"
+    assert await write(calendars, name, event) == "as_wanted"
     assert names(google).count(name) == 1
     assert len(google.writes) == 1
 
@@ -562,7 +562,7 @@ async def test_a_write_that_lands_late_is_recognised(calendars, google, name):
     event = await found(calendars, google)
 
     google.before[name] = [TimeoutError(), lambda: carry_out(google, name)]
-    assert await write(calendars, name, event) == "saved"
+    assert await write(calendars, name, event) == "as_wanted"
     assert names(google).count(name) == 2
     assert google.writes == []
 
@@ -853,7 +853,7 @@ async def test_another_refusal_says_that_nothing_was_done(calendars, google, ask
     google.before["patch"] = [http_error(400, HOME)]
     text = await calendars.carry_out(request)
     assert "refused" in text and "Nothing was changed" in text
-    assert HOME not in text + caplog.text
+    assert "HttpError 400" in caplog.text and HOME not in text + caplog.text
 
 
 @pytest.mark.parametrize("action", ["change", "delete"])
@@ -867,6 +867,57 @@ async def test_an_unknown_result_is_said_to_be_unknown(calendars, google, ask, a
     assert "couldn't confirm" in text and "check the calendar" in text
     assert "Nothing was" not in text
     assert ("may have been emailed" in text) == bool(fields)
+
+
+def done_by_someone_else(google: FakeCalendar, action: str) -> None:
+    if action == "delete":
+        google.events_by_id.clear()
+    else:
+        google.events_by_id["e"] |= NEW | {"etag": "newer"}
+
+
+SEEN = {
+    "change": "The change to Dentist is in the calendar.",
+    "delete": "Dentist is gone from the calendar.",
+}
+NOT_SURE = " I couldn't confirm whether the guests were emailed."
+
+
+@pytest.mark.parametrize("action", ["change", "delete"])
+@pytest.mark.parametrize(("fields", "emails"), [({}, ""), (GUEST, NOT_SURE)])
+async def test_the_same_done_by_someone_else_is_not_claimed(
+    calendars, google, ask, action, fields, emails
+):
+    """Google refuses our write, so it emailed nobody for us."""
+    dentist(google, **fields)
+    request = await ask(action)
+    name = "patch" if action == "change" else "delete"
+    google.before[name] = [lambda: done_by_someone_else(google, action)]
+    assert await calendars.carry_out(request) == SEEN[action] + emails
+    assert google.writes == []
+
+
+@pytest.mark.parametrize("action", ["change", "delete"])
+@pytest.mark.parametrize("error", LOST)
+@pytest.mark.parametrize(("fields", "emails"), [({}, ""), (GUEST, NOT_SURE)])
+async def test_a_lost_answer_leaves_the_emails_unconfirmed(
+    calendars, google, ask, action, error, fields, emails
+):
+    dentist(google, **fields)
+    request = await ask(action)
+    google.after["patch" if action == "change" else "delete"] = [error]
+    assert await calendars.carry_out(request) == SEEN[action] + emails
+    assert len(google.writes) == 1
+
+
+@pytest.mark.parametrize("action", ["change", "delete"])
+@pytest.mark.parametrize("scope", ["following", "all"])
+async def test_more_than_one_event_is_refused(calendars, google, ask, action, scope):
+    add_series(google)
+    request = await ask(action, "s_20270105T080000Z", scope=scope)
+    text = await calendars.carry_out(request)
+    assert "only one event" in text and "series" in text and "Nothing was" in text
+    assert google.calls == []
 
 
 # After a tap that was cut off
@@ -886,8 +937,7 @@ async def test_a_cut_off_deletion_is_told_by_the_event(calendars, google, ask, f
 
     google.events_by_id.clear()
     text = await calendars.outcome(request)
-    assert "Dentist was deleted" in text
-    assert ("may have been emailed" in text) == bool(fields)
+    assert text == SEEN["delete"] + (NOT_SURE if fields else "")
     assert google.writes == []
 
 
@@ -902,7 +952,7 @@ async def test_a_cut_off_change_is_told_by_the_event(calendars, google, ask):
 
     google.events_by_id["e"]["summary"] = "Doctor"
     text = await calendars.outcome(request)
-    assert "Dentist was changed" in text and "may have been emailed" in text
+    assert text == SEEN["change"] + NOT_SURE
 
     google.events_by_id.clear()
     assert "couldn't confirm" in await calendars.outcome(request)

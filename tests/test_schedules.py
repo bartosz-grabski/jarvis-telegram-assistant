@@ -806,7 +806,7 @@ async def test_other_cut_off_buttons_are_reported(schedules, store, telegram, cl
 @pytest.mark.parametrize(
     ("since", "expected"),
     [
-        (lambda google: google.events_by_id.clear(), "Review was deleted"),
+        (lambda google: google.events_by_id.clear(), "Review is gone from the calendar"),
         (lambda google: None, "Review was not deleted"),
         (lambda google: google.events_by_id["e"].update(etag="newer"), "check the calendar"),
         (lambda google: google.errors.append(TimeoutError("c1")), "check the calendar"),

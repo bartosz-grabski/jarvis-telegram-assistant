@@ -428,6 +428,19 @@ async def test_an_event_request_can_wait_again(store):
     assert await store.unfinished_claims(LATER, 300) == [second]
 
 
+async def test_a_failed_tap_cannot_claim_its_event_request_again(store):
+    """Telegram may deliver it once more, after the user read that nothing was done."""
+    request = replace(event_request("e1"), failed_taps=["t1", "t2"])
+    await store.save_event_request(request)
+    assert await store.get_event_request("e1") == request
+    for tap in ("t1", "t2"):
+        assert await store.claim_event_request("e1", "approved", NOW, tap) is None
+    assert await store.get_event_request("e1") == request
+    claimed = await store.claim_event_request("e1", "approved", NOW, "t3")
+    assert claimed and claimed.failed_taps == ["t1", "t2"]
+    assert await store.get_event_request("missing") is None
+
+
 async def test_notice_claimed_once(store):
     rows = [NoticeRow("f1", "Sheet1", "Philodendron ", "A8", "D8", "46381")]
     await store.save_notice(Notice("n1", "s1", rows, LATER))
