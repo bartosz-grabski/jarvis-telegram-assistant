@@ -145,6 +145,10 @@ class Schedules:
 
     async def _run(self, schedule: Schedule, now: datetime) -> None:
         """If this fails before the schedule moves, it runs again when the lease ends."""
+        if schedule.kind == "event_reminder":
+            # It would be sent without a look at the event, and then deleted.
+            logger.error("Schedule %s is an event reminder, which can't be sent yet", schedule.id)
+            return
         try:
             try:
                 next_at = await self._send(schedule, now)

@@ -9,7 +9,7 @@ import pytest
 
 from assistant.config import Limits, Owner
 from assistant.drive import Folder
-from assistant.models import Repeat
+from assistant.models import EventLink, Repeat, Schedule
 from assistant.sheets import Sheets
 from assistant.store import MemoryStore
 from assistant.tools import (
@@ -675,6 +675,22 @@ async def test_change_schedule_refusals(call, store):
     assert "past" in await error(call("change_schedule", id=before.id, next_at="2026-12-24T09:00"))
     assert "reminder" in await error(call("change_schedule", id=before.id, text="Hello"))
     assert await store.schedules() == [before]
+
+
+async def test_event_reminder_is_not_changed_as_another_kind(call, store, actions):
+    link = EventLink("c1", "e1", minutes_before=30)
+    next_at = datetime(2026, 12, 26, 9, 0, tzinfo=UTC)
+    before = Schedule("s1", "Dentist", "event_reminder", next_at, event=link)
+    await store.save_schedule(before)
+    for change in ({"next_at": "2026-12-26T15:00"}, {"repeat": {"every": "day", "at": "08:00"}}):
+        assert "event" in await error(call("change_schedule", id="s1", **change))
+    assert "text" in await error(call("change_schedule", id="s1", text="Hello"))
+    assert await store.schedules() == [before]
+    await ok(call("change_schedule", id="s1", title="Teeth"))
+    [action] = await actions()
+    assert "the event reminder Teeth" in action
+    [changed] = await store.schedules()
+    assert changed == replace(before, title="Teeth")
 
 
 async def test_cancel_schedule(call, store):

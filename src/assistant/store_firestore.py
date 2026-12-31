@@ -23,6 +23,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 from assistant.models import (
     Conversation,
     EditRecord,
+    EventLink,
     Notice,
     PendingEdit,
     PendingEvent,
@@ -366,13 +367,17 @@ class FirestoreStore:
         return await self._take(self._schedules.document(id)) is not None
 
     async def move_schedule(
-        self, id: str, expected_next_at: datetime, next_at: datetime | None
+        self,
+        id: str,
+        expected_next_at: datetime,
+        next_at: datetime | None,
+        event: EventLink | None = None,
     ) -> bool:
         ref = self._schedules.document(id)
 
         @async_transactional
         async def move(tx: AsyncTransaction) -> bool:
-            update = move_update(await _read(ref, tx), expected_next_at, next_at)
+            update = move_update(await _read(ref, tx), expected_next_at, next_at, event)
             if update is None:
                 return False
             if next_at is None:

@@ -472,6 +472,8 @@ async def _change_schedule(args: ChangeSchedule, ctx: ToolContext) -> ToolOutcom
         raise ToolError("Nothing to change was given.")
     if args.text and schedule.kind != "reminder":
         raise ToolError("Only a reminder has a text.")
+    if (args.next_at or args.repeat) and schedule.kind == "event_reminder":
+        raise ToolError("The time of this reminder follows its event, so it can't be set.")
     changes: dict[str, Any] = {}
     if args.title:
         changes["title"] = args.title
@@ -508,7 +510,7 @@ async def _save_schedule(schedule: Schedule, ctx: ToolContext) -> ToolOutcome:
 
 
 async def _saved(schedule: Schedule, verb: str, ctx: ToolContext) -> ToolOutcome:
-    kind = "reminder" if schedule.kind == "reminder" else "sheet check"
+    kind = schedule.kind.replace("_", " ")
     zone = ctx.owner.time_zone
     next_at = _local(schedule.next_at, zone)
     await _record(ctx, f"{verb} the {kind} {schedule.title}, next at {next_at}.")

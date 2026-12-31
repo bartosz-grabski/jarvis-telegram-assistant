@@ -14,6 +14,7 @@ from pydantic import TypeAdapter
 from assistant.models import (
     Conversation,
     EditRecord,
+    EventLink,
     Notice,
     PendingEdit,
     PendingEvent,
@@ -162,10 +163,15 @@ class Store(Protocol):
     async def delete_schedule(self, id: str) -> bool: ...
 
     async def move_schedule(
-        self, id: str, expected_next_at: datetime, next_at: datetime | None
+        self,
+        id: str,
+        expected_next_at: datetime,
+        next_at: datetime | None,
+        event: EventLink | None = None,
     ) -> bool:
         """Set the next run and end the lease, or delete the schedule if `next_at` is None.
 
+        An `event` replaces the saved link in the same write. Without it, that stays as it is.
         False, with nothing changed, if it is gone or no longer has the expected time.
         """
 
@@ -265,11 +271,14 @@ def is_unfinished(doc: Doc, before: datetime) -> bool:
     return bool(taken and doc.get("claimed_at") and doc["claimed_at"] <= before)
 
 
-def move_update(doc: Doc | None, expected: datetime, next_at: datetime | None) -> Doc | None:
+def move_update(
+    doc: Doc | None, expected: datetime, next_at: datetime | None, event: EventLink | None
+) -> Doc | None:
     """The change that moves a schedule, or None if it is gone or was moved."""
     if doc is None or doc["next_at"] != expected:
         return None
-    return {"next_at": next_at and next_at.astimezone(UTC), "lease_until": None}
+    link = {"event": to_doc(event)} if event else {}
+    return {"next_at": next_at and next_at.astimezone(UTC), "lease_until": None} | link
 
 
 def schedule_update(doc: Doc, changes: Doc) -> Doc:
@@ -553,10 +562,14 @@ class MemoryStore:
         return self._docs["schedules"].pop(id, None) is not None
 
     async def move_schedule(
-        self, id: str, expected_next_at: datetime, next_at: datetime | None
+        self,
+        id: str,
+        expected_next_at: datetime,
+        next_at: datetime | None,
+        event: EventLink | None = None,
     ) -> bool:
         doc = self._docs["schedules"].get(id)
-        update = move_update(doc, expected_next_at, next_at)
+        update = move_update(doc, expected_next_at, next_at, event)
         if update is None:
             return False
         if next_at is None:

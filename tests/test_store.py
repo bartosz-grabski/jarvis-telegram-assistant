@@ -10,6 +10,7 @@ from google.api_core.exceptions import Aborted
 from assistant.models import (
     CellChange,
     EditRecord,
+    EventLink,
     Notice,
     NoticeRow,
     PendingEdit,
@@ -590,6 +591,60 @@ async def test_schedule_round_trip(store):
     await store.save_schedule(full)
     [loaded] = await store.schedules()
     assert loaded == full
+
+
+def event_link(**fields) -> EventLink:
+    values = {
+        "series_id": "s1",
+        "every": True,
+        "original_start": "2026-12-25T09:30:00+00:00",
+        "days_before": 1,
+        "at": time(18, 0),
+        "title": "Przegląd",
+        "starts_at": NOW,
+        "remind_at": LATER,
+        "announced": {"2026-12-25T09:30:00+00:00": NOW, "2026-12-26": LATER},
+        "looked_at": NOW,
+    }
+    return EventLink("c1", "e1", **(values | fields))
+
+
+async def test_event_reminder_round_trip(store):
+    full = schedule("s1", kind="event_reminder", event=event_link())
+    await store.save_schedule(full)
+    assert await store.schedules() == [full]
+    assert await store.lease_due(NOW, 60) == [replace(full, lease_until=NOW + timedelta(0, 60))]
+
+
+async def test_schedule_saved_before_event_reminders_still_loads(store):
+    doc = to_doc(schedule("s1"))
+    del doc["event"]
+    if isinstance(store, MemoryStore):
+        store._docs["schedules"]["s1"] = doc
+    else:
+        await store._schedules.document("s1").set(doc)
+    assert await store.schedules() == [schedule("s1")]
+    assert await store.lease_due(NOW, 60)
+    assert await store.move_schedule("s1", NOW, LATER)
+    assert await store.schedules() == [schedule("s1", LATER)]
+
+
+async def test_event_link_is_saved_with_the_move(store):
+    await store.save_schedule(schedule("s1", kind="event_reminder", event=event_link()))
+    sent = event_link(announced={"2026-12-27T09:30:00+00:00": LATER}, paused=True)
+    # Someone else moved it first, so neither is saved.
+    assert not await store.move_schedule("s1", NOW - timedelta(minutes=1), LATER, sent)
+    [kept] = await store.schedules()
+    assert (kept.next_at, kept.event) == (NOW, event_link())
+    assert await store.move_schedule("s1", NOW, LATER, event=sent)
+    [moved] = await store.schedules()
+    assert (moved.next_at, moved.event) == (LATER, sent)
+    # Without a link, the saved one stays.
+    assert await store.move_schedule("s1", LATER, NOW)
+    [moved] = await store.schedules()
+    assert (moved.next_at, moved.event) == (NOW, sent)
+    assert await store.move_schedule("s1", NOW, None, event=sent)
+    assert await store.schedules() == []
 
 
 async def test_schedules_are_listed_by_next_time_and_deleted(store):

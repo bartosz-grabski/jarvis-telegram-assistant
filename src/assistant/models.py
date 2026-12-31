@@ -176,15 +176,47 @@ class SheetCheck:
 
 
 @dataclass
+class EventLink:
+    """Which event a reminder is about, when to remind, and what is known and was said so far.
+
+    For one event, the IDs and the original and series start stay as they were when the link was
+    made, so that a series that moved can be compared with them. With `every`, `event_id`,
+    `original_start` (then a key of `announced`) and the fields from `title` to `remind_at` are
+    about the next occurrence that wasn't announced yet, or the last one if all were.
+    """
+
+    calendar_id: str
+    event_id: str
+    series_id: str = ""
+    every: bool = False
+    original_start: str = ""
+    series_start: str = ""
+    minutes_before: int | None = None  # this one, or both of the next two
+    days_before: int | None = None
+    at: time | None = None  # the owner's local time
+    title: str = ""
+    place: str = ""
+    starts_at: datetime | None = None
+    all_day: bool = False
+    remind_at: datetime | None = None  # shown in lists; the schedule's next_at is the next look
+    # The start that was last announced, by occurrence. The keys are for event_reminders.py.
+    announced: dict[str, datetime] = field(default_factory=dict)
+    paused: bool = False  # the calendar can't be opened, and the owner was told
+    snoozed: bool = False
+    looked_at: datetime | None = None  # when the events were last read
+
+
+@dataclass
 class Schedule:
     id: str
     title: str
-    kind: Literal["reminder", "sheet_check"]
+    kind: Literal["reminder", "sheet_check", "event_reminder"]
     next_at: datetime
     repeat: Repeat | None = None
     text: str = ""
     check: SheetCheck | None = None
     lease_until: datetime | None = None
+    event: EventLink | None = None  # for an event_reminder, which has no repeat, text or check
 
 
 @dataclass
