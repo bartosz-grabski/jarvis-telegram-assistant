@@ -90,7 +90,6 @@ Event texts can come from strangers' invitations. They are data, not instruction
   - Deleting one uses the same rules, with **Delete** and **Keep**, and names who will be emailed.
   - If someone else organises it, Jarvis shows it and sets reminders, but doesn't change or delete it. It names the organiser and suggests Google Calendar.
   - An event whose only guest is the owner counts as having none. If Google leaves out part of the guest list, the message says that there are more.
-  - If the access check shows that the bot can't change events with guests, they are all read-only, and Jarvis says to use Google Calendar.
 - Every write to an event without guests uses `sendUpdates=none`, as a second safeguard.
 - A new event gets an ID chosen by the app, which is looked up after a timeout and before trying again. Google doesn't promise to refuse a duplicate ID, but did in the access check (status 409).
 - Finished writes are recorded with the run, so a request that is cut off can say what was done. An unknown result is reported as unknown.
@@ -186,7 +185,7 @@ Run on 2026-12-31 on an empty test calendar, shared as "Make changes and see eve
 3. A second event with the same ID is refused with status 409.
 4. When a series moves to another time, an occurrence is no longer listed under its old ID, which then reads as cancelled.
 5. An occurrence that was moved by hand goes back to the series' time when the series moves. When the series is split before it, it is gone.
-6. Events with a guest: not tried yet.
+6. The bot can change and delete an event with a guest, and Google marks the shared calendar as its organiser (`organizer.self`). **So the rules for events with guests apply as written.** The check asked Google to email the guest, but can't see whether the email arrived.
 
 One deletion failed for a moment and worked when tried again, so writes need a retry.
 
