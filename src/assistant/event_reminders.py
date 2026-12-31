@@ -4,9 +4,9 @@ All times are worked out in UTC, because Python ignores clock changes between tw
 same zone.
 """
 
-from collections.abc import Iterable
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from assistant.events import Event, midnight, original_start, starts_at
@@ -50,41 +50,94 @@ def remind_at(link: EventLink, event: Event, zone: ZoneInfo) -> datetime:
     if link.minutes_before is not None:
         return start.astimezone(UTC) - timedelta(minutes=link.minutes_before)
     day = start.date() - timedelta(days=link.days_before or 0)
-    moment = datetime.combine(day, link.at or time(), zone).astimezone(UTC)
+    moment = _real(datetime.combine(day, link.at or time()), zone).astimezone(UTC)
     return moment if event.all_day else min(moment, start.astimezone(UTC))
 
 
-def skip_passed(link: EventLink, events: list[Event], now: datetime, zone: ZoneInfo) -> EventLink:
+def skip_passed(
+    link: EventLink,
+    events: list[Event],
+    now: datetime,
+    zone: ZoneInfo,
+    series: Sequence[Event] = (),
+) -> EventLink:
     """For a new link for every occurrence, or one whose reminder time was changed.
 
     Occurrences whose reminder time has passed count as announced for the start they have now, so
-    they are sent only if they move. `events` is as for `after_look`.
+    they are sent only if they move. `events` and `series` are as for `after_look`.
     """
     now = now.astimezone(UTC)
-    passed = {f.key: f.start for f in _find(link, events, zone) if f.remind <= now < f.closes}
+    passed = {
+        f.key: f.start for f in _find(link, events, zone, series) if f.remind <= now < f.closes
+    }
     return replace(link, announced=passed, looked_at=now)
 
 
-def after_look(link: EventLink, events: list[Event], now: datetime, zone: ZoneInfo) -> Step:
+def expected_at(
+    link: EventLink, series: Sequence[Event], zone: ZoneInfo
+) -> list[tuple[str, datetime | date]]:
+    """Where to find the occurrences that `after_look` must get for `every`, wherever they are now.
+
+    Each is a series ID and the original start that the occurrence has at present. `series` is as
+    for `after_look`. Nothing is there if the occurrence was cancelled.
+    """
+    if not link.every:
+        return []
+    keys = set(link.announced)
+    if _is_unsent(link):
+        keys.add(link.original_start)
+    present = {each.id: each for each in series}
+    found = []
+    for key in sorted(keys):
+        if part := present.get(_part_of(link, key)):
+            planned = datetime.fromisoformat(key) + _shift(link, part, zone)
+            found.append((part.id, planned.date() if part.all_day else _real(planned, zone)))
+    return found
+
+
+def follow_split(
+    link: EventLink, first: Event, new_id: str, zone: ZoneInfo, series: Sequence[Event]
+) -> EventLink:
+    """For every occurrence, when its series was split and a new one took over from `first`.
+
+    `first` is that occurrence as it was in the old series, and `series` is as it was then too.
+    From there on, only occurrences of the new series count, at whatever time they are.
+    """
+    return replace(link, split_off=link.split_off | {new_id: _key(link, first, zone, series)})
+
+
+def after_look(
+    link: EventLink,
+    events: list[Event],
+    now: datetime,
+    zone: ZoneInfo,
+    series: Sequence[Event] = (),
+) -> Step:
     """What to do now that the events were read.
 
-    `events` must be complete, because one that is missing counts as cancelled. Cancelled ones are
-    ignored. In any order, it holds:
+    `events` must be complete, because one that is missing counts as cancelled. Cancelled ones and
+    repeats are ignored. In any order, it holds:
     - for one event: that event, also if it has started or if its series moved and it has a new ID.
       Empty if it is gone.
-    - for `every`: the occurrences, not the series itself, that end after `link.looked_at` (or
-      after now if that is None). That covers the announced ones that still exist and those that
-      started since. Later ones can be left out, but not before the first one whose reminder time
-      is still to come. Empty only if no occurrence is left.
+    - for `every`, occurrences and not the series itself, of `link.series_id` and of all in
+      `link.split_off`:
+      - every one that ends after `link.looked_at` (or after now if that is None), up to at least
+        the first one whose reminder time is still to come;
+      - every one that `expected_at` names, even if it has ended or lies further ahead. It may have
+        been moved by hand, and would otherwise count as cancelled.
+      Empty only if no occurrence is left.
+
+    `series` is only for `every`: those series themselves as they are now, without any that are
+    gone. Their starts tell whether they moved.
     """
     now = now.astimezone(UTC)
-    found = _find(link, events, zone)
-    announced = _with_new_keys(link.announced, found)
+    found = _find(link, events, zone, series)
+    told = set(link.announced.values())
     live = [f for f in found if now < f.closes]
-    missed = _missed(link, [f for f in found if f.closes <= now], announced, zone)
+    missed = _missed(link, [f for f in found if f.closes <= now and f.start not in told], zone)
     present = {f.key for f in found}
-    # Announced, but cancelled, or with a new key since their series moved.
-    absent = {key for key, start in announced.items() if key not in present and start > now}
+    # Cancelled after they were announced. They are kept, because they can be restored.
+    absent = {k: at for k, at in link.announced.items() if k not in present and at > now}
     if not live:
         texts = []
         if missed:
@@ -93,7 +146,7 @@ def after_look(link: EventLink, events: list[Event], now: datetime, zone: ZoneIn
             texts = [_gone(link, now, zone)]
         return Step(texts, None, None)
 
-    unsent = [f for f in live if announced.get(f.key) != f.start]
+    unsent = [f for f in live if f.start not in told]
     due = [f for f in unsent if f.remind <= now]
     waiting = [f for f in unsent if f.remind > now]
     texts = []
@@ -102,13 +155,12 @@ def after_look(link: EventLink, events: list[Event], now: datetime, zone: ZoneIn
     if missed:
         texts.append(_too_late(missed, now, zone))
 
-    # The absent ones are kept in case that is taken back. But an occurrence announced under a new
-    # key may be one of them, and if it then moves back, the owner must hear the old start again.
-    kept = {f.key for f in live}
-    if all(f.key in announced for f in due):
-        kept |= absent
-    announced = {key: start for key, start in announced.items() if key in kept}
-    announced |= {f.key: f.start for f in due}
+    said = {f.key: f.start for f in due}
+    kept = {f.key: link.announced[f.key] for f in live if f.key in link.announced}
+    announced = absent | kept | said
+    # In a series that moved by a day, the start announced for one can now be that of another.
+    left = set(announced.values())
+    announced |= {f.key: f.start for f in live if f.start in told - left}
 
     shown = min(waiting, key=lambda f: f.remind) if waiting else live[-1]
     link = replace(_showing(link, shown), announced=announced, paused=False, looked_at=now)
@@ -119,9 +171,12 @@ def after_look(link: EventLink, events: list[Event], now: datetime, zone: ZoneIn
 def without_look(link: EventLink, now: datetime, zone: ZoneInfo, closed: bool) -> Step:
     """What to do if the events couldn't be read. `closed`: not until the owner does something.
 
-    The schedule always stays, because the event may have moved.
+    The schedule stays, because the event may have moved. Only a single event that was announced
+    and has started since isn't kept for a calendar that may stay closed for good.
     """
     now = now.astimezone(UTC)
+    if closed and not link.every and _is_over(link, now, zone):
+        return Step([], None, None)
     if link.paused:
         return Step([], link, now + PAUSED_LOOK)
     next_look = now + LOOK_EVERY
@@ -148,30 +203,69 @@ def without_look(link: EventLink, now: datetime, zone: ZoneInfo, closed: bool) -
 # Occurrences
 
 
-def _find(link: EventLink, events: Iterable[Event], zone: ZoneInfo) -> list[_Found]:
+def _find(
+    link: EventLink, events: Sequence[Event], zone: ZoneInfo, series: Sequence[Event]
+) -> list[_Found]:
     """In order of start."""
-    found = []
+    found = {}
     for event in events:
-        if event.cancelled:
+        key = _key(link, event, zone, series)
+        # If a series was split but couldn't be ended, both have the later occurrences.
+        if event.cancelled or (link.every and event.series_id != _part_of(link, key)):
             continue
         start = starts_at(event, zone).astimezone(UTC)
         remind = remind_at(link, event, zone)
         closes = _closes(start, event.all_day, remind, zone)
-        found.append(_Found(_key(link, event), event, start, remind, closes))
-    return sorted(found, key=lambda f: f.start)
+        found[key] = _Found(key, event, start, remind, closes)
+    return sorted(found.values(), key=lambda f: f.start)
 
 
-def _key(link: EventLink, event: Event) -> str:
-    """The time it was planned for, which stays if it is moved by hand.
+def _key(link: EventLink, event: Event, zone: ZoneInfo, series: Sequence[Event]) -> str:
+    """The local time it was planned for when the link was made.
 
-    Its ID would also change when the series is split without any new times.
+    So it stays the same if the occurrence is moved by hand, or if its series moves or is split.
     """
     if not link.every:
         return ONLY
-    planned = original_start(event)
-    if isinstance(planned, datetime):
-        planned = planned.astimezone(UTC)
-    return planned.isoformat()
+    planned = _wall(original_start(event), zone)
+    part = next((each for each in series if each.id == event.series_id), None)
+    if part is None:
+        return planned.isoformat()
+    # In the hour that a clock change skips, the event is later than its series says.
+    usual = datetime.combine(planned, _wall(original_start(part), zone).time())
+    if _wall(_real(usual, zone), zone) == planned:
+        planned = usual
+    return (planned - _shift(link, part, zone)).isoformat()
+
+
+def _starts(link: EventLink) -> dict[str, str]:
+    """When the series, and those split off it, started by the times of the keys."""
+    return {link.series_id: link.series_start} | link.split_off
+
+
+def _shift(link: EventLink, part: Event, zone: ZoneInfo) -> timedelta:
+    """How far a series has moved, by the clock, as all its occurrences do."""
+    if not (start := _starts(link).get(part.id)):
+        return timedelta()
+    return _wall(original_start(part), zone) - _wall(datetime.fromisoformat(start), zone)
+
+
+def _part_of(link: EventLink, key: str) -> str:
+    """The ID of the series that an occurrence belongs to: the last one split off before it."""
+    begun = [(start, id) for id, start in link.split_off.items() if start <= key]
+    return max(begun)[1] if begun else link.series_id
+
+
+def _wall(value: datetime | date, zone: ZoneInfo) -> datetime:
+    """What a clock shows then, without a zone. A date is its midnight."""
+    if not isinstance(value, datetime):
+        return datetime.combine(value, time())
+    return value.astimezone(zone).replace(tzinfo=None) if value.tzinfo else value
+
+
+def _real(wall: datetime, zone: ZoneInfo) -> datetime:
+    """A time skipped by a clock change moves forward by the hour that was skipped."""
+    return wall.replace(tzinfo=zone).astimezone(UTC).astimezone(zone)
 
 
 def _closes(start: datetime, all_day: bool, remind: datetime, zone: ZoneInfo) -> datetime:
@@ -184,35 +278,17 @@ def _closes(start: datetime, all_day: bool, remind: datetime, zone: ZoneInfo) ->
     return max(start, remind + LOOK_EVERY)
 
 
-def _with_new_keys(announced: dict[str, datetime], found: list[_Found]) -> dict[str, datetime]:
-    """An occurrence with a new key, but at a start already announced, isn't announced again."""
-    announced = dict(announced)
-    gone = announced.keys() - {f.key for f in found}
-    for f in found:
-        if announced.get(f.key) == f.start:
-            continue
-        if old := next((key for key in gone if announced[key] == f.start), None):
-            gone.remove(old)
-            announced[f.key] = announced.pop(old)
-    return announced
+def _missed(link: EventLink, untold: list[_Found], zone: ZoneInfo) -> list[_Found]:
+    """Those of the ones that have started which should have been sent.
 
-
-def _missed(
-    link: EventLink, passed: list[_Found], announced: dict[str, datetime], zone: ZoneInfo
-) -> list[_Found]:
-    """Those that have started and should have been sent.
-
-    One that is going on since before the last look was announced or skipped then.
+    One that is going on since before the last look was announced or skipped then, unless the
+    owner was told of another time or it was the next one.
     """
-    awaited = {ONLY, *announced}
+    awaited = {ONLY, *link.announced}
     if _is_awaited(link, zone):
         awaited.add(_known_key(link))
     since = link.looked_at
-    return [
-        f
-        for f in passed
-        if announced.get(f.key) != f.start and (f.key in awaited or (since and f.closes > since))
-    ]
+    return [f for f in untold if f.key in awaited or (since and f.closes > since)]
 
 
 # What the link knows without a look
@@ -225,11 +301,17 @@ def _known_key(link: EventLink) -> str:
 def _is_unsent(link: EventLink) -> bool:
     if link.starts_at is None or link.remind_at is None:
         return False
-    return link.announced.get(_known_key(link)) != link.starts_at
+    return link.starts_at not in link.announced.values()
 
 
 def _known_close(link: EventLink, zone: ZoneInfo) -> datetime:
     return _closes(link.starts_at, link.all_day, link.remind_at, zone)
+
+
+def _is_over(link: EventLink, now: datetime, zone: ZoneInfo) -> bool:
+    """Whether the event it knows was announced and has started."""
+    known = link.starts_at is not None and link.remind_at is not None
+    return known and not _is_unsent(link) and _known_close(link, zone) <= now
 
 
 def _is_awaited(link: EventLink, zone: ZoneInfo) -> bool:

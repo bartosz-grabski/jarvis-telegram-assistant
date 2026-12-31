@@ -9,6 +9,8 @@ from assistant.event_reminders import (
     PAUSED_LOOK,
     Step,
     after_look,
+    expected_at,
+    follow_split,
     remind_at,
     skip_passed,
     without_look,
@@ -40,13 +42,20 @@ def one(**fields: Any) -> EventLink:
 
 
 def every(**fields: Any) -> EventLink:
-    fields = {"minutes_before": 30, "looked_at": at("01-01 00:00")} | fields
+    """Of a series that started on 4 January at 14:00."""
+    times = {"minutes_before": 30, "looked_at": at("01-01 00:00")}
+    fields = times | {"series_start": at("01-04 14:00").isoformat()} | fields
     return EventLink("YOUR_CALENDAR_ID", "", series_id="s", every=True, **fields)
 
 
-def look(link: EventLink | None, events: list[Event], now: str) -> Step:
+def series(start: str = "01-04 14:00", id: str = "s") -> Event:
+    return event(start, id=id)
+
+
+def look(link: EventLink | None, events: list[Event], now: str, *present: Event) -> Step:
+    """`present` is the series, if it isn't as in `every`."""
     assert link
-    step = after_look(link, events, at(now), WARSAW)
+    step = after_look(link, events, at(now), WARSAW, present or [series()])
     check(step, now)
     return step
 
@@ -229,7 +238,19 @@ def test_calendar_closes_when_there_is_nothing_left_to_send(sent, now):
         "Its reminder is paused until I can open it again."
     ]
     assert not step.sent
-    assert fail(step.link, "01-04 15:00", closed=True).texts == []
+    assert fail(step.link, "01-04 13:59", closed=True).texts == []
+
+
+def test_a_finished_event_isnt_kept_for_a_closed_calendar():
+    link = look(one(), [event()], "01-04 13:30").link
+    paused = fail(link, "01-04 13:35", closed=True).link
+    for told in (link, paused):
+        assert not ended(fail(told, "01-04 13:59", closed=True))
+        assert fail(told, "01-04 14:00", closed=True) == Step([], None, None)
+        assert not ended(fail(told, "01-04 14:00"))  # it may have moved
+    unsent = look(one(), [event()], "01-04 13:00").link
+    step = fail(unsent, "01-04 14:10", closed=True)
+    assert len(step.texts) == 1 and not ended(fail(step.link, "01-04 16:00", closed=True))
 
 
 # When
@@ -370,32 +391,154 @@ def test_a_whole_series_that_is_gone_is_said(now):
 
 def test_a_moved_series_is_announced_for_its_new_time_only():
     link = look(every(), days(4, 5), "01-04 13:30").link
-    later = days(4, 5, hour="15:00")  # with new IDs and new original starts
-    step = look(link, later, "01-04 13:35")
+    later, moved = days(4, 5, hour="15:00"), series("01-04 15:00")  # with new IDs
+    step = look(link, later, "01-04 13:35", moved)
     assert step.texts == [] and step.link.remind_at == at("01-04 14:30")
     # Back again before that: 14:00 is still what the owner knows.
     assert look(step.link, days(4, 5), "01-04 13:40").texts == []
-    step = look(step.link, later, "01-04 14:30")
+    step = look(step.link, later, "01-04 14:30", moved)
     assert step.texts == ["Reminder: Dentist at 15:00"]
     # Back again after that: now they know 15:00.
-    step = look(step.link, days(4, 5, hour="14:40"), "01-04 14:35")
+    step = look(step.link, days(4, 5, hour="14:40"), "01-04 14:35", series("01-04 14:40"))
     assert step.texts == ["Reminder: Dentist at 14:40"]
-    step = look(step.link, later, "01-04 14:36")
+    step = look(step.link, later, "01-04 14:36", moved)
     assert step.texts == ["Reminder: Dentist at 15:00"]
 
 
-def test_a_new_series_at_the_same_times_is_not_announced_again():
-    link = look(every(), days(4, 5), "01-04 13:30").link
-    renamed = days(4, 5, series_id="new", title="Dr Ada")
-    assert stays_quiet(look(link, renamed, "01-04 13:35"), "01-04 13:35")
+def test_a_series_that_moves_away_and_back_repeats_nothing():
+    two_days = every(minutes_before=2 * 24 * 60)
+    link = look(two_days, days(4, 5, 6), "01-03 14:00").link
+    assert len(link.announced) == 2
+    later, moved = days(4, 5, 6, hour="13:00"), series("01-04 13:00")
+    step = look(link, later, "01-03 13:30", moved)
+    assert len(step.sent) == 2
+    # The next one becomes due while the series is away.
+    step = look(step.link, later, "01-04 12:30", moved)
+    assert stays_quiet(step, "01-04 12:30")
+    step = look(step.link, later, "01-04 13:00", moved)
+    assert step.sent == ("e_01-06 13:00",)
+    link = look(link, days(4, 5, 6, hour="16:00"), "01-03 14:05", series("01-04 16:00")).link
+    # Only the 4th was announced for 16:00, so only for that one does 14:00 count as new.
+    step = look(link, days(4, 5, 6), "01-03 14:10")
+    assert step.texts == ["Reminder: Dentist on 2027-01-04 at 14:00"]
 
 
-def test_a_series_moved_to_where_its_occurrence_already_was():
+def test_a_series_moved_by_a_day_repeats_no_start_that_was_announced():
+    link = look(every(minutes_before=2 * 24 * 60), days(4, 5, 6), "01-03 14:00").link
+    moved = series("01-05 14:00")
+    step = look(link, days(5, 6, 7), "01-04 09:00", moved)
+    assert step.texts == []
+    step = look(step.link, days(5, 6, 7), "01-04 14:00", moved)
+    assert step.texts == ["Reminder: Dentist on 2027-01-06 at 14:00"]
+    assert look(step.link, days(5, 6, 7), "01-04 14:05", moved).texts == []
+
+
+def test_a_series_moved_across_a_clock_change_keeps_its_occurrences():
+    planned = ["03-27 14:00", "03-28 14:00", "03-29 14:00"]
+    link = every(series_start=at("03-27 14:00").isoformat(), minutes_before=2 * 24 * 60)
+    step = look(link, [event(p, p) for p in planned], "03-26 14:00", series("03-27 14:00"))
+    known = set(step.link.announced)
+    # The first one now starts after the change, two days of 23 and 24 hours later.
+    later = [event(p, p) for p in ("03-28 15:00", "03-29 15:00", "03-30 15:00")]
+    step = look(step.link, later, "03-27 15:00", series("03-28 15:00"))
+    assert step.sent == ("e_03-28 15:00", "e_03-29 15:00")
+    assert set(step.link.announced) == known
+
+
+def test_an_occurrence_in_the_hour_that_the_clocks_skip_stays_the_same_one():
+    # On 28 March there is no 02:30, so that day's event is at 03:30.
+    link = every(series_start=at("03-27 02:30").isoformat(), minutes_before=24 * 60)
+    half_past_two = [event("03-28 03:30", "03-28 03:30")]
+    half_past_one = [event("03-28 01:30", "03-28 01:30")]
+    link = look(link, half_past_two, "03-27 03:30", series("03-27 02:30")).link
+    known = set(link.announced)
+    assert expected_at(link, [series("03-27 02:30")], WARSAW) == [("s", at("03-28 03:30"))]
+    step = look(link, half_past_one, "03-27 04:00", series("03-27 01:30"))
+    assert step.sent and set(step.link.announced) == known
+    # Back again, after the other time was announced.
+    step = look(step.link, half_past_two, "03-27 04:05", series("03-27 02:30"))
+    assert step.texts == ["Reminder: Dentist on 2027-03-28 at 03:30"]
+
+
+@pytest.mark.parametrize("sent", [True, False])
+def test_a_series_that_moves_into_the_past_is_said(sent):
+    link = look(every(), days(4, 5), "01-04 13:30" if sent else "01-04 13:00").link
+    hour, now = ("13:00", "01-04 13:35") if sent else ("12:30", "01-04 13:05")
+    moved = series(f"01-04 {hour}")
+    step = look(link, days(4, 5, hour=hour), now, moved)
+    assert step.texts == [
+        f"Dentist at {hour} has already started, and I didn't remind you in time."
+    ]
+    assert not step.sent
+    assert look(step.link, days(4, 5, hour=hour), "01-04 13:40", moved).texts == []
+
+
+@pytest.mark.parametrize("sent", [True, False])
+def test_an_occurrence_moved_by_hand_to_a_time_that_is_over_is_said(sent):
+    link = look(every(), days(4, 5), "01-04 13:30" if sent else "01-04 13:00").link
+    events = [event("01-04 10:00", "01-04 14:00"), *days(5)]
+    # The caller finds it where the link says to look.
+    assert ("s", at("01-04 14:00")) in expected_at(link, [series()], WARSAW)
+    step = look(link, events, "01-04 13:35")
+    assert step.texts == ["Dentist at 10:00 has already started, and I didn't remind you in time."]
+    assert look(step.link, events, "01-04 13:40").texts == []
+
+
+def test_an_occurrence_cancelled_and_restored_is_announced_once():
+    link = look(every(minutes_before=2 * 24 * 60), days(4, 5, 6), "01-02 14:00").link
+    link = look(link, days(5, 6), "01-02 15:00").link
+    step = look(link, days(5, 6), "01-03 14:00")
+    assert step.sent == ("e_01-05 14:00",)
+    assert look(step.link, days(4, 5, 6), "01-03 15:00").texts == []
+
+
+def test_an_occurrence_moved_by_hand_in_a_series_that_moves():
     alone = [event("01-04 15:00", "01-04 14:00"), *days(5)]
     link = look(every(), alone, "01-04 14:30").link
-    step = look(link, days(4, 5, hour="15:00"), "01-04 14:35")
+    # Google gives it the time of the series again, which here is the one announced.
+    later, moved = days(4, 5, hour="15:00"), series("01-04 15:00")
+    step = look(link, later, "01-04 14:35", moved)
     assert stays_quiet(step, "01-04 14:35")
-    assert look(step.link, days(4, 5, hour="15:00"), "01-04 14:40").texts == []
+    # Another time is announced.
+    step = look(step.link, days(4, 5, hour="14:50"), "01-04 14:40", series("01-04 14:50"))
+    assert step.texts == ["Reminder: Dentist at 14:50"]
+
+
+@pytest.mark.parametrize("hour", ["14:00", "16:00"])
+def test_a_split_carries_on_with_the_new_series(hour):
+    two_days = every(minutes_before=2 * 24 * 60)
+    link = look(two_days, days(4, 5, 6), "01-03 14:00").link  # 4 and 5 are announced
+    link = follow_split(link, days(5)[0], "new", WARSAW, [series()])
+    new = [event(f"01-0{n} {hour}", f"01-0{n} {hour}", series_id="new") for n in (5, 6)]
+    present = [series(), series(f"01-05 {hour}", "new")]
+    step = look(link, [*days(4), *new], "01-03 16:30", *present)
+    again = ["Reminder: Dentist on 2027-01-05 at 16:00"] if hour == "16:00" else []
+    assert step.texts == again
+    # If the old series couldn't be ended, its copies don't count.
+    step = look(step.link, [*days(4, 5, 6), *new], "01-03 16:35", *present)
+    assert step.texts == []
+    assert set(expected_at(step.link, present, WARSAW)) == {
+        ("s", at("01-04 14:00")),
+        ("new", at(f"01-05 {hour}")),
+        ("new", at(f"01-06 {hour}")),
+    }
+    # Its first half ends without a word, and the new series goes on.
+    step = look(step.link, new, "01-04 17:00", *present)
+    assert step.sent == ("e_01-06 " + hour,)
+
+
+def test_where_to_look_for_expected_occurrences():
+    link = look(every(), days(4, 5), "01-04 13:30").link
+    assert set(expected_at(link, [series("01-04 15:00")], WARSAW)) == {
+        ("s", at("01-04 15:00")),
+        ("s", at("01-05 15:00")),
+    }
+    assert set(expected_at(link, [series("01-04")], WARSAW)) == {
+        ("s", date(2027, 1, 4)),
+        ("s", date(2027, 1, 5)),
+    }
+    assert expected_at(link, [], WARSAW) == []  # the series is gone
+    assert expected_at(one(), [], WARSAW) == []
 
 
 def test_a_reminder_time_that_passed_before_the_link_was_made_is_skipped():

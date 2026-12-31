@@ -605,6 +605,7 @@ def event_link(**fields) -> EventLink:
         "remind_at": LATER,
         "announced": {"2026-12-25T09:30:00+00:00": NOW, "2026-12-26": LATER},
         "looked_at": NOW,
+        "split_off": {"s1_R20270118T130000": "2027-01-18T14:00:00"},
     }
     return EventLink("c1", "e1", **(values | fields))
 
