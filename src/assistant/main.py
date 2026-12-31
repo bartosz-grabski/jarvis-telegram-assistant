@@ -17,9 +17,10 @@ from google.cloud.tasks_v2 import CloudTasksAsyncClient
 from google.oauth2 import id_token
 
 from assistant.app import create_app
+from assistant.calendars import Calendars
 from assistant.config import Settings
 from assistant.creator import Creator
-from assistant.drive import Folder, google_services
+from assistant.drive import Folder, calendar_service, google_services
 from assistant.logs import set_up_logging
 from assistant.prompt import system_prompt
 from assistant.queue import Queue
@@ -52,6 +53,14 @@ def build(env: Mapping[str, str]) -> FastAPI:
     telegram = Telegram(settings.telegram_token, settings.owner_id, http)
     folder = Folder(drive_service, settings.folder_id, limits.google_call)
     sheets = Sheets(sheets_service, folder, store, limits, clock)
+    calendars = Calendars(
+        calendar_service(limits.google_call),
+        settings.calendar_ids,
+        settings.assistant_email,
+        limits.google_call,
+        owner.time_zone,
+        limits,
+    )
     creator = Creator(
         lambda: settings.drive_user_token, settings.folder_id, folder, limits.google_call
     )
@@ -71,6 +80,7 @@ def build(env: Mapping[str, str]) -> FastAPI:
             limits,
             reader=reader,
             owner=owner,
+            calendars=calendars,
         )
 
     agent = ClaudeAgent(claude, build_registry(), context, limits, system_prompt(owner))

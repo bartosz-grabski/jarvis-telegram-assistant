@@ -31,6 +31,8 @@ TOOL_SECTIONS = {
     "cancel_schedule": "Reminders",
     "create_sheet_check": "Sheet checks",
     "create_sheet_file": "Creating sheets",
+    "list_events": "Google Calendar",
+    "read_event": "Google Calendar",
     "remember": "Remembered facts",
     "forget": "Remembered facts",
     "ask_choice": "Chats and questions",

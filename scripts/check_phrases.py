@@ -29,8 +29,17 @@ from push_secrets import ScriptError, claude_key
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))  # for tests.fakes
 
-from tests.fakes import PLANTS, FakeDrive, FakeSheets, FakeTelegram, make_pdf, plant_sheets  # noqa: E402
+from tests.fakes import (  # noqa: E402
+    PLANTS,
+    FakeCalendar,
+    FakeDrive,
+    FakeSheets,
+    FakeTelegram,
+    make_pdf,
+    plant_sheets,
+)
 
+from assistant.calendars import Calendars  # noqa: E402
 from assistant.config import Limits, Owner  # noqa: E402
 from assistant.drive import Folder  # noqa: E402
 from assistant.prompt import system_prompt  # noqa: E402
@@ -141,12 +150,16 @@ class World:
         folder = Folder(self.drive, "root", limits.google_call)
         sheets = Sheets(self.fake, folder, self.store, limits, clock)
 
+        self.calendar = FakeCalendar()
+        calendars = Calendars(
+            self.calendar, ["calendar"], "bot@example.com", limits.google_call, ZONE, limits
+        )
         reader = Reader(self.drive, folder, self.telegram, client, limits)
 
         def context(run_id: str) -> ToolContext:
             return ToolContext(
                 run_id, sheets, folder, self.store, self.telegram, NoCreator(), clock, limits,
-                reader=reader, owner=owner,
+                reader=reader, owner=owner, calendars=calendars,
             )  # fmt: skip
 
         agent = ClaudeAgent(client, build_registry(), context, limits, system_prompt(owner))

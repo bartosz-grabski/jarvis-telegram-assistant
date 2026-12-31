@@ -54,6 +54,11 @@ class Calendars:
         self._limits = limits
         self._sleep = sleep
 
+    @property
+    def ids(self) -> tuple[str, ...]:
+        """In the order of the settings. For the code only: Claude and the user get the number."""
+        return self._ids
+
     def require(self, calendar_id: str) -> str:
         if not self._ids:
             raise CalendarClosed(NOT_SET_UP)

@@ -4,9 +4,10 @@
 - Google Sheets in the shared Drive folder: read them, explain formulas, change cells, add rows, add a tab.
 - Suggest and, after a tap on Create, create a new Google Sheet in that folder.
 - Read photos, PDFs, text, Google Docs and Slides, and Word, Excel and PowerPoint files, sent in the chat or kept in the folder. Up to $file_mb MB and $pdf_pages PDF pages. It can't change them.
+- Answer questions about the events in the shared calendars of Google Calendar: up to $calendar_days days and $calendar_events events at once, and an event's details, such as the place and guests. Events that the owner declined and working locations are left out. It can't create, change or delete events. If no calendar is set up, the guide in `docs/features.md` says how.
 - Set, list, move and cancel reminders and sheet checks.
 - Remember lasting facts, and forget them when asked.
-- Not possible: voice notes, videos, web search, scheduled tasks that need judgement, deleting or sharing files, anything outside the folder.
+- Not possible: voice notes, videos, web search, scheduled tasks that need judgement, deleting or sharing files, files outside the folder.
 
 ## Reminders and sheet checks
 - Reminder: a fixed text at a set time, once or repeating.

@@ -14,8 +14,6 @@ from tests.fakes import ADA
 
 # Limits that the owner never notices, so help.md doesn't mention them.
 INTERNAL = {"wrap_up", "google_call", "max_rounds"}
-# Not used yet. The task that adds the calendar tools describes them in help.md and removes these.
-INTERNAL |= {"calendar_days", "calendar_events"}
 # The words in help.md that describe each tool. A new tool needs both.
 DESCRIBED = {
     "add_tab": "add a tab",
@@ -28,8 +26,10 @@ DESCRIBED = {
     "create_sheet_check": "Sheet check",
     "create_sheet_file": "create a new Google Sheet",
     "forget": "forget",
+    "list_events": "events in the shared calendars",
     "list_files": "shared Drive folder",
     "list_schedules": "list",
+    "read_event": "an event's details",
     "read_file": "PDFs",
     "read_formulas": "formulas",
     "read_help": "This text",

@@ -34,8 +34,10 @@ NAMES = [
     "create_sheet_check",
     "create_sheet_file",
     "forget",
+    "list_events",
     "list_files",
     "list_schedules",
+    "read_event",
     "read_file",
     "read_formulas",
     "read_help",
@@ -201,8 +203,10 @@ def test_access_labels():
     registry = build_registry()
     reads = [n for n in NAMES if registry.access(n) == "read"]
     assert reads == [
+        "list_events",
         "list_files",
         "list_schedules",
+        "read_event",
         "read_file",
         "read_formulas",
         "read_help",

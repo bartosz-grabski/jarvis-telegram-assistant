@@ -398,6 +398,15 @@ async def test_phrase_check_finds_a_change_that_is_not_named():
     assert len(result.problems) == 1 and "names the change" in result.problems[0]
 
 
+async def test_phrase_check_has_a_calendar():
+    asked = call("1", "list_events", first_day="2026-12-25", last_day="2026-12-25")
+    client = FakeClient(reply(asked), reply(text("Nothing today.")))
+    result = await try_phrase(client, ADA, {"messages": ["what's on today?"]})
+    assert result.problems == []
+    [answer] = client.requests[-1]["messages"][-1]["content"]
+    assert json.loads(answer["content"]) == {"events": [], "truncated": False}
+
+
 def test_phrases_cover_a_mixed_message_and_an_answered_question():
     phrases = json.loads((ROOT / "tests" / "phrases.json").read_text())
     by_text = {" / ".join(p["messages"]): p for p in phrases}

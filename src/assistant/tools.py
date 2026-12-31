@@ -1,34 +1,40 @@
-"""The tools Claude can use. Each one is defined once, here, and labelled read or write."""
+"""The tools Claude can use, each labelled read or write. Those for events are in event_tools.py."""
 
-import json
 import logging
-from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, time, timedelta
+from collections.abc import Iterable
+from dataclasses import asdict, replace
+from datetime import datetime, time
 from typing import Annotated, Any, Literal, get_args
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from pydantic import (
     AfterValidator,
-    BaseModel,
-    ConfigDict,
     Field,
     StringConstraints,
     ValidationError,
     model_validator,
 )
 
-from assistant.config import Limits, Owner
-from assistant.creator import Creator
-from assistant.drive import Folder, NotInFolder
+from assistant.calendars import CalendarError
+from assistant.drive import NotInFolder
+from assistant.event_tools import TOOLS as EVENT_TOOLS
 from assistant.help import help_text
 from assistant.models import CellChange, PendingFile, Prompt, Repeat, Schedule, SheetCheck
-from assistant.reader import Reader, ReadError
+from assistant.reader import ReadError
 from assistant.schedules import next_time
-from assistant.sheets import EditResult, SheetError, Sheets
-from assistant.store import Store
-from assistant.telegram import Button, Telegram
+from assistant.sheets import EditResult, SheetError
+from assistant.telegram import Button
+from assistant.toolkit import (
+    Access,
+    Input,
+    Tool,
+    ToolContext,
+    ToolError,
+    ToolOutcome,
+    _json,
+    _record,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,53 +44,6 @@ WEEKDAYS: tuple[Weekday, ...] = get_args(Weekday)
 # How a run's recorded actions start if they only sent the user a message.
 ASKED, FOR_APPROVAL, PROPOSED = "Asked: ", "Sent for approval: ", "Proposed a new sheet: "
 ONLY_SENT = (ASKED, FOR_APPROVAL, PROPOSED)
-
-type Access = Literal["read", "write"]
-type Handler = Callable[[Any, ToolContext], Awaitable[ToolOutcome]]
-
-
-class ToolError(Exception):
-    """The request can't be carried out. The message is written for Claude."""
-
-
-@dataclass(frozen=True)
-class ToolContext:
-    run_id: str
-    sheets: Sheets
-    folder: Folder
-    store: Store
-    telegram: Telegram
-    creator: Creator
-    clock: Callable[[], datetime]
-    limits: Limits = Limits()
-    request: str = ""  # the user's message
-    reader: Reader | None = None
-    owner: Owner = field(kw_only=True)
-
-    def buttons_expire(self) -> datetime:
-        return self.clock() + timedelta(hours=self.limits.approval_hours)
-
-
-@dataclass(frozen=True)
-class ToolOutcome:
-    """`ends_turn` means the run is over and waits for the user."""
-
-    content: str
-    is_error: bool = False
-    ends_turn: bool = False
-
-
-class Input(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-
-@dataclass(frozen=True)
-class Tool:
-    name: str
-    description: str
-    input_model: type[Input]
-    access: Access
-    handler: Handler
 
 
 class Registry:
@@ -115,7 +74,7 @@ class Registry:
             return ToolOutcome(f"Invalid input. {_problems(error)}", is_error=True)
         try:
             return await tool.handler(args, ctx)
-        except (ToolError, SheetError, ReadError, NotInFolder) as error:
+        except (ToolError, SheetError, ReadError, NotInFolder, CalendarError) as error:
             return ToolOutcome(str(error), is_error=True)
         except Exception as error:
             # Only the type: the message could quote file contents.
@@ -133,18 +92,6 @@ def _problems(error: ValidationError) -> str:
     return "; ".join(
         f"{'.'.join(map(str, e['loc'])) or 'input'}: {e['msg']}" for e in error.errors()
     )
-
-
-async def _record(ctx: ToolContext, text: str) -> None:
-    """Note what was done, in case the run ends without an answer. The work itself is done."""
-    try:
-        await ctx.store.record_action(ctx.run_id, text)
-    except Exception as error:
-        logger.warning("Action of %s was not recorded: %s", ctx.run_id, type(error).__name__)
-
-
-def _json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False)
 
 
 # Inputs
@@ -751,5 +698,6 @@ def build_registry() -> Registry:
                 "write",
                 _cancel_schedule,
             ),
+            *EVENT_TOOLS,
         ]
     )

@@ -107,6 +107,33 @@ Jarvis suggests a name and columns for a new sheet, with **Create** and **Change
 
 **It can't:** create other types of files, or undo a created sheet. Delete it in Google Drive.
 
+## Google Calendar
+
+Jarvis answers questions about the events in the calendars that you share with it: what is on a day, in a week or between other dates, and an event's details, such as its place, description and guests. Repeating events are listed on each of their days. Events that you declined and working locations are left out.
+
+**Try it:** "What's my schedule for today?", "Am I free on Friday afternoon?", "Who is coming to the review?"
+
+> Today:
+> 09:30–10:00 Stand-up
+> 14:00–15:00 Dentist, 12 High Street
+> All day: Ada's birthday
+
+**Set up:** This is optional. Without it, Jarvis says that the calendar isn't set up.
+
+1. Find your bot's address. **It is different for every deployment**, because it contains your project's ID: `assistant@PROJECT_ID.iam.gserviceaccount.com`. This command shows yours:
+
+        terraform -chdir=infra/bootstrap output assistant_email
+
+2. In Google Calendar on a computer, open the calendar's **Settings and sharing**, and share it with that address as **Make changes and see event details**. The similar permission "Make changes (see private events as free/busy)" hides the details of private events. A work account may not allow sharing outside the organisation.
+3. Copy the calendar's ID from the same settings page.
+4. Set `calendar_ids = ["YOUR_CALENDAR_ID"]` in `infra/main/terraform.tfvars`. For more calendars, separate their IDs with commas.
+5. Run `uv run python scripts/deploy.py`.
+6. Ask "What's my schedule for today?".
+
+**Settings and limits:** `calendar_ids`, and `time_zone` for all times, whatever zone the calendar uses. `limits.calendar_days` and `limits.calendar_events` limit one listing. Jarvis says so if a list was cut off.
+
+**It can't:** create, change or delete events, or see a calendar that isn't both shared with it and listed in `calendar_ids`. If the permission hides an event's details, it sees only that you are busy.
+
 ## Remembered facts
 
 Jarvis keeps lasting facts that you tell it, such as which file is for what, and uses them in later chats.

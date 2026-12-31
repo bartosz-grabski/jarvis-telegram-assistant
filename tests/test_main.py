@@ -44,6 +44,8 @@ ENV = {
     "OWNER_NAME": "Ada",
     "TIME_ZONE": "Asia/Kolkata",
     "LIMIT_GOOGLE_CALL": "7",
+    "CALENDAR_IDS": '["home", "work"]',
+    "ASSISTANT_EMAIL": "bot@example.com",
 }
 
 
@@ -92,6 +94,8 @@ async def test_bot_signs_in_with_full_drive_and_sheets_access(main, scopes):
         "https://www.googleapis.com/auth/drive",
         "https://www.googleapis.com/auth/spreadsheets",
     } in scopes
+    # On its own, so that neither sign-in can do what the other does.
+    assert {"https://www.googleapis.com/auth/calendar.events"} in scopes
 
 
 async def test_each_client_gets_its_own_setting(main, monkeypatch):
@@ -107,10 +111,24 @@ async def test_each_client_gets_its_own_setting(main, monkeypatch):
         monkeypatch.setattr(main, name, make)
 
     names = ["AsyncClient", "Telegram", "Folder", "Creator", "AsyncAnthropic", "Queue"]
-    for name in [*names, "create_app"]:
+    for name in [*names, "calendar_service", "Calendars", "create_app"]:
         record(name)
+    make_agent = main.ClaudeAgent
+    contexts = []
+
+    def agent(claude: Any, registry: Any, context: Any, *rest: Any) -> Any:
+        contexts.append(context("r1"))
+        return make_agent(claude, registry, context, *rest)
+
+    monkeypatch.setattr(main, "ClaudeAgent", agent)
     main.build(ENV)
 
+    assert made["calendar_service"][0] == (7,)
+    ids, address, seconds, zone, limits = made["Calendars"][0][1:]
+    assert (ids, address, seconds) == (("home", "work"), "bot@example.com", 7)
+    assert (zone.key, limits.google_call) == ("Asia/Kolkata", 7)
+    [context] = contexts
+    assert context.calendars.ids == ("home", "work")
     assert made["AsyncClient"][1] == {"project": "the-project"}
     assert made["Telegram"][0][:2] == ("the-telegram-token", 42)
     assert made["Folder"][0][1:] == ("the-folder", 7)
