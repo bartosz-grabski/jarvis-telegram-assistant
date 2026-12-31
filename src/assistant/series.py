@@ -15,6 +15,7 @@ from assistant.events import (
     NO_TITLE,
     Event,
     is_rrule,
+    known_zone,
     names_day,
     original_start,
     rest_of,
@@ -107,7 +108,7 @@ def changed_alone(event: Event, series: Event, zone: ZoneInfo) -> bool:
     """Whether an occurrence was cancelled or changed by hand."""
     if event.cancelled or event.start != original_start(event):
         return True
-    own = _own_zone(series) or zone
+    own = known_zone(series.zone) or zone
     # By the clock too, because a night can have a clock change.
     if event.end - event.start != series.end - series.start and _length(event, own) != _length(
         series, own
@@ -136,7 +137,7 @@ def is_planned(event: Event, series: Event) -> bool:
     start = original_start(event)
     if not isinstance(start, datetime) or not isinstance(series.start, datetime):
         return isinstance(start, datetime) == isinstance(series.start, datetime)
-    own = _own_zone(series)
+    own = known_zone(series.zone)
     if own is None:
         return True
     return start.astimezone(own).time() == series.start.astimezone(own).time()
@@ -163,7 +164,7 @@ def change_body(
     splits = scope == "following"
     if splits and (len(series.rule) != 1 or not is_rrule(series.rule[0])):
         raise ValueError(CANNOT_SPLIT)
-    own = _own_zone(series) or zone
+    own = known_zone(series.zone) or zone
     if series.zone and own.key != series.zone:
         raise ValueError(f"The series has a time zone that I don't know. {ELSEWHERE}")
     planned = original_start(event)
@@ -225,7 +226,7 @@ def times_after(
     event: Event, series: Event, scope: Scope, body: dict[str, Any], zone: ZoneInfo
 ) -> tuple[Event, Event]:
     """The event as the series plans it, before and after the change."""
-    own = _own_zone(series) or zone
+    own = known_zone(series.zone) or zone
     planned = _clock(original_start(event), own)
     first = planned if scope == "following" else _clock(series.start, own)
     before = replace(event, start=_at(planned, own), end=_at(planned + _length(series, own), own))
@@ -262,14 +263,6 @@ def _length(event: Event, zone: ZoneInfo) -> timedelta:
 
 def _day(value: datetime | date) -> date:
     return value.date() if isinstance(value, datetime) else value
-
-
-def _own_zone(series: Event) -> ZoneInfo | None:
-    """None if Google names none, or one that isn't known here."""
-    try:
-        return ZoneInfo(series.zone) if series.zone else None
-    except KeyError, OSError, ValueError:
-        return None
 
 
 # What is said

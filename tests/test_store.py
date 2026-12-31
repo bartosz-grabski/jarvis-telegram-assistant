@@ -605,6 +605,7 @@ def event_link(**fields) -> EventLink:
         "remind_at": LATER,
         "announced": {"2026-12-25T09:30:00+00:00": NOW, "2026-12-26": LATER},
         "looked_at": NOW,
+        "series_zone": "Europe/Warsaw",
         "split_off": {"s1_R20270118T130000": "2027-01-18T14:00:00"},
     }
     return EventLink("c1", "e1", **(values | fields))
@@ -634,18 +635,61 @@ async def test_event_link_is_saved_with_the_move(store):
     await store.save_schedule(schedule("s1", kind="event_reminder", event=event_link()))
     sent = event_link(announced={"2026-12-27T09:30:00+00:00": LATER}, paused=True)
     # Someone else moved it first, so neither is saved.
-    assert not await store.move_schedule("s1", NOW - timedelta(minutes=1), LATER, sent)
+    assert not await store.move_schedule(
+        "s1", NOW - timedelta(minutes=1), LATER, sent, event_link()
+    )
     [kept] = await store.schedules()
     assert (kept.next_at, kept.event) == (NOW, event_link())
-    assert await store.move_schedule("s1", NOW, LATER, event=sent)
+    assert await store.move_schedule("s1", NOW, LATER, event=sent, read=event_link())
     [moved] = await store.schedules()
     assert (moved.next_at, moved.event) == (LATER, sent)
     # Without a link, the saved one stays.
     assert await store.move_schedule("s1", LATER, NOW)
     [moved] = await store.schedules()
     assert (moved.next_at, moved.event) == (NOW, sent)
-    assert await store.move_schedule("s1", NOW, None, event=sent)
+    assert await store.move_schedule("s1", NOW, None, event=sent, read=sent)
     assert await store.schedules() == []
+
+
+async def test_event_link_is_saved_only_over_the_one_that_was_read(store):
+    old, split = event_link(split_off={}), event_link()
+    await store.save_schedule(schedule("s1", kind="event_reminder", event=old))
+    [read] = await store.lease_due(NOW, 60)
+    # Someone else saves a link while the tick works with the old one. The time stays.
+    assert await store.move_schedule("s1", NOW, NOW, event=split, read=read.event)
+    assert not await store.move_schedule("s1", NOW, LATER, event=old, read=read.event)
+    assert not await store.move_schedule("s1", NOW, None, read=read.event)
+    [kept] = await store.schedules()
+    assert (kept.next_at, kept.event) == (NOW, split)
+    with pytest.raises(ValueError, match="read"):
+        await store.move_schedule("s1", NOW, LATER, event=old)
+    with pytest.raises(ValueError, match="read"):
+        await store.move_schedule("s1", NOW, None)
+    assert await store.move_schedule("s1", NOW, None, read=kept.event)
+    assert await store.schedules() == []
+
+
+async def test_event_link_saved_before_a_field_was_added_counts_as_the_one_read(store):
+    link = event_link(split_off={}, series_zone="")
+    doc = to_doc(schedule("s1", kind="event_reminder", event=link))
+    del doc["event"]["split_off"], doc["event"]["series_zone"]
+    if isinstance(store, MemoryStore):
+        store._docs["schedules"]["s1"] = doc
+    else:
+        await store._schedules.document("s1").set(doc)
+    [read] = await store.schedules()
+    assert await store.move_schedule("s1", NOW, LATER, event=event_link(), read=read.event)
+
+
+async def test_simultaneous_saves_of_a_link_have_one_winner(store):
+    await store.save_schedule(schedule("s1", kind="event_reminder", event=event_link()))
+    links = [event_link(title=title) for title in ("one", "two")]
+    saved = await asyncio.gather(
+        *(store.move_schedule("s1", NOW, NOW, event=link, read=event_link()) for link in links)
+    )
+    assert sorted(saved) == [False, True]
+    [kept] = await store.schedules()
+    assert kept.event == links[saved.index(True)]
 
 
 async def test_schedules_are_listed_by_next_time_and_deleted(store):

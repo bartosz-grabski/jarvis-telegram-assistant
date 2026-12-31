@@ -174,6 +174,14 @@ def original_start(event: Event) -> datetime | date:
     return datetime.fromisoformat(text) if "T" in text else date.fromisoformat(text)
 
 
+def known_zone(name: str) -> ZoneInfo | None:
+    """None if Google names none, or one that isn't known here."""
+    try:
+        return ZoneInfo(name) if name else None
+    except KeyError, OSError, ValueError:
+        return None
+
+
 def midnight(day: date, zone: ZoneInfo) -> datetime:
     """When the day begins. Where a clock change skips midnight, that is an hour later."""
     return datetime.combine(day, time(), zone).astimezone(UTC).astimezone(zone)

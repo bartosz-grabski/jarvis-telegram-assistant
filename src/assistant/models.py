@@ -179,8 +179,8 @@ class SheetCheck:
 class EventLink:
     """Which event a reminder is about, when to remind, and what is known and was said so far.
 
-    The series start, and for one event also its IDs and original start, stay as they were when the
-    link was made, so that a series that moved can be compared with them. With `every`, `event_id`,
+    The series ID, start and zone, and for one event also its ID and original start, stay as they
+    were when the link was made, to compare a series that moved with them. With `every`, `event_id`,
     `original_start` (then a key of `announced`) and the fields from `title` to `remind_at` are
     about the next occurrence that wasn't announced yet, or the last one if all were.
     """
@@ -204,6 +204,7 @@ class EventLink:
     paused: bool = False  # the calendar can't be opened, and the owner was told
     snoozed: bool = False
     looked_at: datetime | None = None  # when the events were last read
+    series_zone: str = ""  # of the series when the link was made
     # Series split off this one, by ID, with the key of the first occurrence of each.
     split_off: dict[str, str] = field(default_factory=dict)
 

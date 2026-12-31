@@ -168,11 +168,14 @@ class Store(Protocol):
         expected_next_at: datetime,
         next_at: datetime | None,
         event: EventLink | None = None,
+        read: EventLink | None = None,
     ) -> bool:
         """Set the next run and end the lease, or delete the schedule if `next_at` is None.
 
         An `event` replaces the saved link in the same write. Without it, that stays as it is.
-        False, with nothing changed, if it is gone or no longer has the expected time.
+        `read` is the link that the caller read before. It is needed with `event`, and to delete
+        a schedule that has a link, so that nobody undoes what someone else saved since.
+        False, with nothing changed, if it is gone or no longer has the expected time or that link.
         """
 
     async def update_schedule(self, id: str, **changes: Any) -> Schedule | None:
@@ -272,10 +275,19 @@ def is_unfinished(doc: Doc, before: datetime) -> bool:
 
 
 def move_update(
-    doc: Doc | None, expected: datetime, next_at: datetime | None, event: EventLink | None
+    doc: Doc | None,
+    expected: datetime,
+    next_at: datetime | None,
+    event: EventLink | None,
+    read: EventLink | None,
 ) -> Doc | None:
-    """The change that moves a schedule, or None if it is gone or was moved."""
+    """The change that moves a schedule, or None if it is gone, was moved or has another link."""
     if doc is None or doc["next_at"] != expected:
+        return None
+    if not read and (event or (next_at is None and doc.get("event"))):
+        raise ValueError("A link can only be replaced or deleted by whoever read it")
+    # As records, because an older document can lack fields.
+    if read and from_doc(Schedule, doc).event != read:
         return None
     link = {"event": to_doc(event)} if event else {}
     return {"next_at": next_at and next_at.astimezone(UTC), "lease_until": None} | link
@@ -567,9 +579,10 @@ class MemoryStore:
         expected_next_at: datetime,
         next_at: datetime | None,
         event: EventLink | None = None,
+        read: EventLink | None = None,
     ) -> bool:
         doc = self._docs["schedules"].get(id)
-        update = move_update(doc, expected_next_at, next_at, event)
+        update = move_update(doc, expected_next_at, next_at, event, read)
         if update is None:
             return False
         if next_at is None:
