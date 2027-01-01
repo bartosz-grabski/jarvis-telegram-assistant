@@ -103,8 +103,10 @@ class _Calendar:
     def get(self, id: str) -> dict:
         return self._events.get(calendarId=self._id, eventId=id).execute()
 
-    def occurrences(self, id: str) -> list[dict]:
-        found = self._events.instances(calendarId=self._id, eventId=id).execute()["items"]
+    def occurrences(self, id: str, original_start: str = "") -> list[dict]:
+        """With `original_start`, only the one planned for then."""
+        only = {"originalStart": original_start} if original_start else {}
+        found = self._events.instances(calendarId=self._id, eventId=id, **only).execute()["items"]
         return sorted(_live(found), key=lambda event: event["originalStartTime"]["dateTime"])
 
     def clean_up(self) -> None:
@@ -176,6 +178,21 @@ def check(service: Any, calendar: str) -> list[Finding]:
             _ask("What happens to an occurrence when its series moves?", _moved, events, start),
             _ask("And to one that was moved by hand before?", _moved_by_hand, events, start),
             _ask("And to one moved by hand when its series is split?", _split, events, start),
+            _ask(
+                "Does an occurrence that was never changed on its own keep its etag?",
+                _same_etag,
+                events,
+                start,
+            ),
+            _ask("Can it be changed with If-Match and that etag?", _change_one, events, start),
+            _ask(
+                "Is a change of it with an outdated If-Match refused?",
+                _old_change_of_one,
+                events,
+                start,
+            ),
+            _ask("Is it found by its original start?", _by_start, events, start),
+            _ask("Is its ID the series' ID and its original start?", _id_form, events, start),
         ]
     finally:
         events.clean_up()
@@ -272,6 +289,51 @@ def _split(events: _Calendar, start: datetime) -> str:
     if by_hand in [event["id"] for event in events.occurrences(series)]:
         return "it stays in the old series"
     return f"it is gone ({_status(events, by_hand)})"
+
+
+# An occurrence that was never changed on its own. Jarvis changes one in the same way.
+
+
+def _untouched(events: _Calendar, start: datetime) -> tuple[str, dict]:
+    """The ID of a new series, and its third occurrence."""
+    series = events.make(start, "FREQ=WEEKLY;COUNT=4")["id"]
+    return series, events.get(events.occurrences(series)[2]["id"])
+
+
+def _same_etag(events: _Calendar, start: datetime) -> str:
+    _, event = _untouched(events, start)
+    return "yes" if events.get(event["id"])["etag"] == event["etag"] else "no"
+
+
+def _change_one(events: _Calendar, start: datetime) -> str:
+    _, event = _untouched(events, start)
+    try:
+        events.change(event["id"], {"location": "Here"}, event["etag"])
+    except HttpError as error:
+        return f"no, it was refused with status {error.status_code}"
+    saved = events.get(event["id"]).get("location") == "Here"
+    return "yes" if saved else "no, it wasn't saved"
+
+
+def _old_change_of_one(events: _Calendar, start: datetime) -> str:
+    _, event = _untouched(events, start)
+    events.change(event["id"], {"location": "Here"})
+    return _refused(lambda: events.change(event["id"], {"location": "There"}, event["etag"]))
+
+
+def _by_start(events: _Calendar, start: datetime) -> str:
+    series, event = _untouched(events, start)
+    found = events.occurrences(series, event["originalStartTime"]["dateTime"])
+    if [each["id"] for each in found] == [event["id"]]:
+        return "yes"
+    return f"no, it gives {len(found)} events"
+
+
+def _id_form(events: _Calendar, start: datetime) -> str:
+    """As `Calendars` makes the ID to look one up."""
+    series, event = _untouched(events, start)
+    planned = datetime.fromisoformat(event["originalStartTime"]["dateTime"]).astimezone(UTC)
+    return "yes" if event["id"] == f"{series}_{planned:%Y%m%dT%H%M%SZ}" else "no"
 
 
 def _status(events: _Calendar, id: str) -> str:

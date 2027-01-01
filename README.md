@@ -204,7 +204,7 @@ A change to a feature or setting also updates [Features](docs/features.md) and [
 |---|---|
 | `deploy.py` | Deploys, the first time and every time after |
 | `check.py` | Runs the checks above |
-| `check_phrases.py` | **Optional, and costs Claude credit** (about $1.40 for 22 phrases in December 2026, and there are more now). Sends the phrases in `tests/phrases.json` to the real Claude, on made-up sheets and a made-up calendar in memory, and checks what it changed. Useful after changing the instructions or tools. Nothing runs it by itself |
+| `check_phrases.py` | **Optional, and costs Claude credit** (about $1.40 for 22 phrases in December 2026, and there are more now). Sends the phrases in `tests/phrases.json` to the real Claude, on made-up sheets and a made-up calendar in memory, and checks what it changed. Four replies are left for you to read, because a script can't judge their words. Useful after changing the instructions or tools. Nothing runs it by itself |
 | `prompt_size.py` | Shows how much longer the instructions and tools got. Free, but needs an Anthropic key |
 | `push_secrets.py`, `set_image.py`, `set_webhook.py` | The single steps of `deploy.py` |
 | `ask_live.py` | Asks the deployed bot one question, and checks that no sheet or calendar event changed |

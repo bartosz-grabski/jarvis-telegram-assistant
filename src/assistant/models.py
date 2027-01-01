@@ -120,6 +120,8 @@ class Run:
     stop_requested: bool = False
     request: str = ""  # shortened
     actions: list[str] = field(default_factory=list)  # what it completed outside the sheets
+    # What it may have saved in the calendar, in words, until it is known. Empty if nothing.
+    unsure: str = ""
 
 
 @dataclass

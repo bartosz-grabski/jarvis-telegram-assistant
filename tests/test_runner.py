@@ -414,6 +414,14 @@ async def test_saved_reminder_is_named_when_a_run_fails(runner, telegram, agent,
         assert "No files were changed" not in text
 
 
+async def test_an_event_in_doubt_is_named_when_a_run_fails(runner, telegram, agent, store):
+    doubt = "The new event Dentist may have been saved. Please check the calendar."
+    agent.during = lambda: store.set_unsure("tg-1", doubt)
+    agent.error = AgentError("No.")
+    await runner.handle(REQUEST)
+    assert telegram.texts[-1] == f"No.\n{doubt}"
+
+
 async def test_saved_reminder_is_named_even_if_the_sheet_cannot_be_checked(
     runner, telegram, agent, store, sheets, monkeypatch
 ):

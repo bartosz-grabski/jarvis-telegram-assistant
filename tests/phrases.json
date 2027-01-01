@@ -90,7 +90,10 @@
   {
     "messages": ["what's my schedule for today?"],
     "says": [
-      ["12:00", "12.00", "12:30", "12.30", "at 12", "noon", "Noon"],
+      [
+        "12:00", "12.00", "at 12", "from 12", "12 pm", "12pm", "12 PM", "12PM", "noon", "Noon",
+        "12–12:30", "12-12:30", "12 – 12:30", "12 - 12:30", "12 to 12:30"
+      ],
       ["Stand-up", "stand-up", "Standup", "standup", "stand up"]
     ],
     "omits": ["Cinema", "Ola", "Dentist", "Review", "Yoga"]
@@ -98,9 +101,12 @@
   {
     "messages": ["co mam w kalendarzu w tym tygodniu?"],
     "says": [
-      ["12:00", "12.00", "12:30", "12.30", "o 12", "południe"],
-      ["18:00", "18.00", "o 18", "18–20", "18-20"],
-      ["Ola", "Oli", "Olę"]
+      [
+        "12:00", "12.00", "o 12", "od 12", "południe",
+        "12–12:30", "12-12:30", "12 – 12:30", "12 - 12:30", "12 do 12:30"
+      ],
+      ["18:00", "18.00", "o 18", "od 18", "18–20", "18-20", "18 – 20", "18 - 20", "18 do 20"],
+      ["Ola", "Oli", "Olę", "Olą"]
     ],
     "omits": ["Dentist", "dentyst", "Review", "Yoga", "jog"]
   },

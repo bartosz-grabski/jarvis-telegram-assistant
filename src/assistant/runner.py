@@ -345,9 +345,9 @@ class Runner:
         return text
 
     async def _actions(self, run_id: str) -> list[str]:
-        """What the run did outside the sheets, in words."""
+        """What the run did, or may have done, outside the sheets, in words."""
         run = await self._store.get_run(run_id)
-        return run.actions if run else []
+        return [*run.actions, *filter(None, [run.unsure])] if run else []
 
     async def _leave_note(self, progress: _Progress, text: str) -> None:
         try:

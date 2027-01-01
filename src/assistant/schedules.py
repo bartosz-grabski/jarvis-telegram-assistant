@@ -169,9 +169,11 @@ class Schedules:
         await asyncio.gather(*(self._run(schedule, now, looks) for schedule in due))
         for run in await self._store.stuck_runs(now, self._limits.stop + STUCK_AFTER_LIMIT):
             await self._report_stuck(run, now)
+        # One limit for all of them, so that the tick ends in time.
+        until = asyncio.get_running_loop().time() + self._limits.google_call
         # By then the request that claimed the button has ended.
         for claimed in await self._store.unfinished_claims(now, ACTIVE_RUN_SECONDS):
-            await self._report_cut_off(claimed, now)
+            await self._report_cut_off(claimed, now, until)
         # Last, because the reports above are sent as replies too.
         for reply in await self._store.lease_replies(now, LEASE_SECONDS):
             await self._send_reply(reply, now)
@@ -502,16 +504,20 @@ class Schedules:
 
     async def _finished_work(self, run: Run) -> str:
         edited = await self._sheets.outcome(run.id)
-        if not run.actions:
+        if not (run.actions or run.unsure):
             return edited
-        actions = "\n".join(["Finished:", *run.actions])
+        finished = ["Finished:", *run.actions] if run.actions else []
+        actions = "\n".join(filter(None, [*finished, run.unsure]))
         # Without edits, `edited` says that nothing was changed, which would mislead here.
         return f"{edited}\n{actions}" if await self._store.edits_for_run(run.id) else actions
 
-    async def _report_cut_off(self, claimed: Claimed, now: datetime) -> None:
-        """Settle a button whose work never ended, and say what is known about it."""
+    async def _report_cut_off(self, claimed: Claimed, now: datetime, until: float) -> None:
+        """Settle a button whose work never ended, and say what is known about it.
+
+        `until` is when to stop looking in the calendar, by the clock of the event loop.
+        """
         try:
-            if text := await self._describe_cut_off(claimed):
+            if text := await self._describe_cut_off(claimed, until):
                 await self._store.save_reply(Reply(f"claim:{claimed.id}", text, now, now))
             if await self._store.finish_claim(claimed) and text:
                 logger.error("Button %s was cut off", claimed.id)
@@ -519,7 +525,7 @@ class Schedules:
         except Exception as error:
             logger.error("Button %s was not settled: %s", claimed.id, describe_error(error))
 
-    async def _describe_cut_off(self, claimed: Claimed) -> str:
+    async def _describe_cut_off(self, claimed: Claimed, until: float) -> str:
         """Empty if nothing can have been lost."""
         match claimed:
             case PendingEdit():
@@ -531,8 +537,7 @@ class Schedules:
                 outcome = "Please check the folder before asking again."
             case PendingEvent():
                 what = f"{claimed.labels[0]} for {claimed.title}"
-                calendars = self._calendars
-                outcome = await calendars.outcome(claimed) if calendars else unconfirmed(claimed)
+                outcome = await self._event_outcome(claimed, until)
             case Notice():
                 rows = [r for r in claimed.rows if r.file_id]
                 if not rows:
@@ -540,6 +545,16 @@ class Schedules:
                 what = f"The button you tapped for {_names(rows)}"
                 outcome = await self._sheets.outcome(f"done:{claimed.id}")
         return f"{what} may not have finished.\n{outcome}"
+
+    async def _event_outcome(self, request: PendingEvent, until: float) -> str:
+        if self._calendars is None:
+            return unconfirmed(request)
+        try:
+            async with asyncio.timeout_at(until):
+                return await self._calendars.outcome(request)
+        except TimeoutError:
+            logger.warning("Button %s was not checked in time", request.id)
+            return unconfirmed(request)
 
     async def _send_reply(self, reply: Reply, now: datetime) -> None:
         """If this fails, the parts not yet sent are tried again when the lease ends."""

@@ -738,6 +738,91 @@ async def test_phrase_check_finds_a_change_in_the_calendar(step, problem):
     assert len(result.problems) == 1 and result.problems[0].startswith(problem)
 
 
+TODAY = "what's my schedule for today?"
+
+
+@pytest.mark.parametrize("phrase", calendar_phrases(), ids=lambda p: " / ".join(p["messages"]))
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"description": "Bring popcorn"},
+        {"attendees": [{"email": "ada@example.com"}]},
+        {"colorId": "5"},
+        {"visibility": "private"},
+        {"hangoutLink": "https://meet.example"},
+    ],
+)
+async def test_every_calendar_phrase_finds_an_unasked_change_of_another_event(phrase, fields):
+    world = World(FakeClient(), ADA)
+    before = await find_problems(world, phrase)
+    world.calendar.events_by_id["cinema"] |= fields
+    after = await find_problems(world, phrase)
+    [found] = [p for p in after if p.startswith("changed events")]
+    assert "cinema" in found.casefold() and found not in before
+
+
+async def test_phrase_check_finds_a_new_description():
+    step = use("change_event", "cinema", description="Bring popcorn")
+    [problem] = await problems_of(TODAY, step, "12:00 Stand-up")
+    assert problem.startswith("changed events") and "popcorn" in problem
+
+
+async def test_phrase_check_finds_another_way_to_repeat():
+    world = World(FakeClient(), ADA)
+    world.calendar.events_by_id["yoga"]["recurrence"] = ["RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=WE"]
+    problems = await find_problems(world, phrase_named(TODAY))
+    assert any(p.startswith("changed events") for p in problems)
+
+
+@pytest.mark.parametrize(
+    ("start", "step"),
+    [
+        (
+            "move the dentist",
+            use("change_event", "dentist", start="2026-12-28T16:00", description="Moved"),
+        ),
+        (
+            "move the dentist",
+            use("change_event", "dentist", start="2026-12-28T16:00", title="Dentist (moved)"),
+        ),
+        (
+            "move yoga on 30 December",
+            use("change_event", NEXT_YOGA, scope="this", start="2026-12-30T19:00", place="Gym"),
+        ),
+        (
+            "move yoga to Thursdays",
+            use(
+                "change_event",
+                LATE_YOGA,
+                scope="following",
+                start="2027-01-07T18:00",
+                description="Moved",
+            ),
+        ),
+        (
+            "add the hairdresser",
+            use("create_event", title="Hairdresser", start="2026-12-26T15:00", description="Bob's"),
+        ),
+        (
+            "add piano",
+            use(
+                "create_event",
+                title="Piano",
+                start="2026-12-31T17:00",
+                repeat={
+                    "every": "week",
+                    "weekdays": ["monday", "thursday"],
+                    "until": "2027-02-25",
+                },
+            ),
+        ),
+    ],
+)
+async def test_phrase_check_finds_more_than_was_asked_in_the_right_event(start, step):
+    [problem] = await problems_of(start, step, "Done.")
+    assert problem.startswith("changed events")
+
+
 def phrase_named(start: str) -> dict:
     """The phrase with just this message, or else the one about the calendar that starts so."""
     phrases = json.loads((ROOT / "tests" / "phrases.json").read_text())
@@ -938,11 +1023,29 @@ async def test_phrase_check_prints_the_replies_to_read(capsys):
     assert [r.problems for r in results] == [[], [], [], []]
     show_to_read(results)
     printed = capsys.readouterr().out
-    assert printed.startswith("\nRead these yourself") and "not these words" in printed
+    assert printed.startswith("\nLeft for you to read: 3.") and "not these words" in printed
     assert "Which hour? [12:00] [13:00]" in printed
     assert "Undone. OK?" in printed
     assert "I can't undo that. Shall I move it back to 14:00?" in printed
     assert "Moved." not in printed and "Hello" not in printed
+    assert "failed" not in printed
+
+
+async def test_phrase_check_marks_a_failed_phrase_in_the_replies_to_read(capsys):
+    step = use("create_event", title="Lunch", start="2026-12-26T12:00")
+    client = FakeClient(reply(step), reply(text("Added. OK?")))
+    failed = await try_phrase(client, ADA, phrase_named(LUNCH))
+    passed = await try_phrase(FakeClient(reply(text("When?"))), ADA, phrase_named(ABOUT_DENTIST))
+    show_to_read([failed, passed])
+    printed = capsys.readouterr().out
+    assert "- failed: add lunch with Ola" in printed
+    assert "- remind me about the dentist" in printed
+
+
+def test_the_readme_says_how_many_replies_a_person_has_to_read():
+    phrases = json.loads((ROOT / "tests" / "phrases.json").read_text())
+    assert len([p for p in phrases if p.get("asks") == "either"]) == 4
+    assert "Four replies are left for you to read" in (ROOT / "README.md").read_text()
 
 
 def test_phrase_check_prints_no_heading_without_replies_to_read(capsys):
@@ -979,11 +1082,33 @@ async def test_phrase_check_finds_words_in_the_case_given_or_one_of_several():
         ("what's my schedule for today?", "Just a standup at noon."),
         ("what's my schedule for today?", "One thing today: stand-up, 12–12:30 pm."),
         ("co mam w kalendarzu w tym tygodniu?", "Dziś o 12 stand-up, jutro o 18 kino, potem Ola."),
+        ("co mam w kalendarzu w tym tygodniu?", "Stand-up 12-12:30, kino 18–20:00, z Olą tort."),
+        ("co mam w kalendarzu w tym tygodniu?", "Od 12 do 12:30 stand-up, 18.00 kino, Ola."),
         ("who is coming to the review", "Only ada@example.com. Blue folder, please."),
+        (TODAY, "Stand-up at 12."),
+        (TODAY, "Stand-up, 12 to 12:30."),
+        (TODAY, "12 – 12:30 Stand-up"),
+        (TODAY, "Stand-up, 12 pm."),
+        (TODAY, "Stand-up from 12.00 to 12.30"),
     ],
 )
 async def test_phrase_check_accepts_other_words_for_the_same_facts(start, said):
     assert await problems_of(start, said) == []
+
+
+@pytest.mark.parametrize(
+    ("start", "said"),
+    [
+        (TODAY, "Stand-up is at 12:30."),
+        (TODAY, "Stand-up at 12.30"),
+        (TODAY, "Stand-up, 12:30-13:00"),
+        ("co mam w kalendarzu w tym tygodniu?", "Dziś o 12:30 stand-up, o 18 kino, potem Ola."),
+        ("co mam w kalendarzu w tym tygodniu?", "Dziś o 12 stand-up, o 18:30 kino, potem Ola."),
+    ],
+)
+async def test_phrase_check_finds_a_wrong_start(start, said):
+    [problem] = await problems_of(start, said)
+    assert problem.startswith("missing in the last reply")
 
 
 async def test_phrase_check_finds_deleted_events_and_emails():

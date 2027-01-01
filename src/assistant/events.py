@@ -10,6 +10,7 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 NO_TITLE = "(no title)"
+QUOTED = 80  # the most characters of someone else's text in a sentence
 # At least one of these is there unless Google shows only when the calendar is busy.
 DETAILS = {"summary", "creator", "organizer"}
 FREQUENCIES = {"day": "DAILY", "week": "WEEKLY", "month": "MONTHLY", "year": "YEARLY"}
@@ -150,9 +151,15 @@ def why_read_only(event: Event) -> str:
     if event.kind != "default":
         return "This kind of event can only be changed in Google Calendar."
     if not event.own:
-        organiser = event.organiser or "someone else"
+        organiser = quoted(event.organiser) if event.organiser else "someone else"
         return f"It is organised by {organiser}, so it can only be changed in Google Calendar."
     return ""
+
+
+def quoted(text: str) -> str:
+    """For a sentence that Claude reads: on one line, short, and with a clear end."""
+    line = " ".join(text.split()).replace('"', "'")
+    return f'"{line[:QUOTED]}{"..." if len(line) > QUOTED else ""}"'
 
 
 def without_ids(event: Event, ids: Sequence[str]) -> Event:

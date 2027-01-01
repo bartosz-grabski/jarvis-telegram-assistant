@@ -29,6 +29,7 @@ from assistant.events import (
     EventRepeat,
     days_of,
     new_times,
+    quoted,
     show_when,
     to_google_times,
     to_rule,
@@ -334,7 +335,7 @@ async def _create_event(args: CreateEvent, ctx: ToolContext) -> ToolOutcome:
         body["recurrence"] = [f"RRULE:{rule}"]
     # The same call made twice in a run then makes one event.
     key = _json([ctx.run_id, args.model_dump()])
-    return await _save(ctx, "Created", args.title, calendars.create(key, body))
+    return await _save(ctx, "Created", args.title, lambda: calendars.create(key, body))
 
 
 async def _change_event(args: ChangeEvent, ctx: ToolContext) -> ToolOutcome:
@@ -368,7 +369,7 @@ async def _change_event(args: ChangeEvent, ctx: ToolContext) -> ToolOutcome:
             "Not saved yet. The user now has the old and new values, and who will be emailed, with "
             "Confirm and Cancel buttons."
         )
-    return await _save(ctx, "Changed", event.title, calendars.patch(event, body))
+    return await _save(ctx, "Changed", event.title, lambda: calendars.patch(event, body))
 
 
 async def _change_series(
@@ -400,19 +401,22 @@ async def _change_series(
         shown = {name: body.get(name, "") for name in texts}
         lines = [show_part(series, event, scope, zone)]
         lines += _changes(series, before, after, shown, zone)
-        lines += warnings(risks, event, zone)
+        lines += warnings(risks, event, zone, only_texts=body == texts)
         lines.append(NOT_COPIED if splits else NO_UNDO)
         await _ask(ctx, args, "change", scope, event, series, lines, body, risks)
         return ToolOutcome(
-            "Not saved yet. The user now has the old and new values, and what can be lost or who "
-            "will be emailed, with Confirm and Cancel buttons."
+            "Not saved yet. The user now has the old and new values, and what can be lost, who will "
+            "be emailed or what couldn't be checked, with Confirm and Cancel buttons."
         )
     # Without the version, so that the same call after a failure can't make a second new series.
     key = _json([ctx.run_id, args.model_dump(exclude={"version"})])
-    writing = calendars.save_scope(event, series, scope, body, False, key)
     day = split_at(event, zone)[:10] if splits else ""
     note = f"Tell them: {NOT_COPIED}" if splits else CHANGED_ALL
-    return await _save(ctx, "Changed", series.title, writing, note, day)
+
+    def write() -> Awaitable[tuple[SavedPart, Event | None]]:
+        return calendars.save_scope(event, series, scope, body, False, key)
+
+    return await _save(ctx, "Changed", series.title, write, note, day)
 
 
 def _changes(
@@ -521,17 +525,21 @@ async def _save(
     ctx: ToolContext,
     verb: Literal["Created", "Changed"],
     title: str,
-    writing: Awaitable[tuple[SavedPart, Event | None]],
+    write: Callable[[], Awaitable[tuple[SavedPart, Event | None]]],
     note: str = "",
     split: str = "",
 ) -> ToolOutcome:
-    """Wait for the write, and record what is known about it even if the run is stopped.
+    """Write, and record what is known about it even if the run is stopped or the process dies.
 
     `note` is for Claude if it was saved. `split` is the day from which a series is split.
     """
     what = f"The {'new event' if verb == 'Created' else 'change to the event'} {title}"
+    both = f" The old and new series may both be there from {split}." if split else ""
+    unsure = f"{what} may have been saved.{both} Please check the calendar."
+    # Before the write, because after it the process may not live to say so.
+    await _set_unsure(ctx, unsure)
     try:
-        saved, event = await writing
+        saved, event = await write()
         if event is not None:
             when = show_when(event, ctx.owner.time_zone)
             kind, first = ("repeating event", "first ") if event.rule else ("event", "")
@@ -543,12 +551,13 @@ async def _save(
     except asyncio.CancelledError:
         with suppress(TimeoutError):
             async with asyncio.timeout(RECORD_SECONDS):
-                both = f" The old and new series may both be there from {split}." if split else ""
-                await _record(ctx, f"{what} may have been saved.{both} Please check the calendar.")
+                await _record(ctx, unsure)
         raise
     except CalendarError:
+        await _set_unsure(ctx, "")
         raise
     except Exception as error:
+        await _set_unsure(ctx, "")
         # Only the type: the message can quote the calendar's ID.
         logger.warning("Run %s: an event was not saved: %s", ctx.run_id, type(error).__name__)
         raise ToolError(
@@ -558,13 +567,23 @@ async def _save(
         described = _describe(event, _calendars(ctx).ids, ctx.owner.time_zone)
         return ToolOutcome(f"Saved. {_json(described)}" + (f"\n{note}" if note else ""))
     if saved == "changed_since":
+        await _set_unsure(ctx, "")
         raise ToolError(READ_AGAIN)
     if split:
-        raise ToolError(f"{split_result(title, split, saved)} {DONT_REPEAT}")
+        raise ToolError(f"{split_result(quoted(title), split, saved)} {DONT_REPEAT}")
     raise ToolError(
         "I couldn't confirm whether this was saved. Don't repeat it. Look with list_events, and "
         "tell them if it is still unclear."
     )
+
+
+async def _set_unsure(ctx: ToolContext, text: str) -> None:
+    """A store that fails or is slow doesn't hold up the write."""
+    try:
+        async with asyncio.timeout(RECORD_SECONDS):
+            await ctx.store.set_unsure(ctx.run_id, text)
+    except Exception as error:
+        logger.warning("Doubt of %s was not saved: %s", ctx.run_id, type(error).__name__)
 
 
 # Reminders
@@ -787,8 +806,8 @@ TOOLS: list[Tool] = [
         "it with read_event first. Fields left out stay as they are. With scope following or all, "
         "start and end are the new ones of this event, and the others move by as much. It is saved "
         "at once, so ask first if the event, day or time is unclear. If it has guests, or other "
-        "events of the series could lose something, the user gets Confirm and Cancel buttons "
-        "instead. Only a result that starts with Saved means "
+        "events of the series could lose something, or the series is too long to check, the user "
+        "gets Confirm and Cancel buttons instead. Only a result that starts with Saved means "
         "that it was saved. You can't change guests, how often an event repeats, or which "
         "calendar it is in, and undo doesn't cover events.",
         ChangeEvent,

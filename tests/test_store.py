@@ -186,6 +186,22 @@ async def test_run_keeps_its_completed_actions(store):
     assert await store.get_run("gone") is None
 
 
+async def test_run_keeps_what_it_was_writing_until_that_is_recorded(store):
+    await store.claim_run("r1", "chat", NOW)
+    assert (await store.get_run("r1")).unsure == ""
+    await store.set_unsure("r1", "The event may have been saved.")
+    [stuck] = await store.stuck_runs(NOW + timedelta(seconds=240), 240)
+    assert stuck.unsure == "The event may have been saved."
+    await store.record_action("r1", "Created the event")
+    run = await store.get_run("r1")
+    assert (run.unsure, run.actions) == ("", ["Created the event"])
+    await store.set_unsure("r1", "x")
+    await store.set_unsure("r1", "")
+    assert (await store.get_run("r1")).unsure == ""
+    await store.set_unsure("gone", "x")
+    assert await store.get_run("gone") is None
+
+
 async def test_simultaneous_actions_are_all_kept(store):
     await store.claim_run("r1", "chat", NOW)
     await asyncio.gather(*(store.record_action("r1", text) for text in "abcdefgh"))

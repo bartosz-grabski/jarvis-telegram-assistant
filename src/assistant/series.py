@@ -275,8 +275,11 @@ def show_part(series: Event, event: Event, scope: Scope, zone: ZoneInfo) -> str:
     return f"{series.title}, from {show_when(before, zone)}"
 
 
-def warnings(risks: Risks, event: Event, zone: ZoneInfo) -> list[str]:
-    """Without the guests. A split is from the original start of `event` on."""
+def warnings(risks: Risks, event: Event, zone: ZoneInfo, only_texts: bool = False) -> list[str]:
+    """Without the guests. A split is from the original start of `event` on.
+
+    `only_texts` is for a change that leaves alone what was changed by hand.
+    """
     lines, split = [], _show_planned(event, zone)
     if risks.changed:
         lines.append(
@@ -290,9 +293,10 @@ def warnings(risks: Risks, event: Event, zone: ZoneInfo) -> list[str]:
         lines.append(f"These are now dated after {split}, but stay as they are:")
         lines += _list(risks.left, zone)
     if risks.cut_off:
+        hidden = "guests" if only_texts else "guests, or events changed by hand,"
         lines.append(
-            "The series is too long to check all of it, so there may be guests, or events changed "
-            "by hand, that aren't shown."
+            f"The series is too long to check all of it, so there may be {hidden} that aren't "
+            "shown."
         )
     if risks.extras:
         lines.append("The new part won't have the video link or files.")

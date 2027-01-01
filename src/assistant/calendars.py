@@ -399,7 +399,7 @@ class Calendars:
             changed=tuple(changed) if loses else (),
             gone_too=tuple(gone_too),
             left=tuple(left),
-            cut_off=(loses or not body) and cut_off,
+            cut_off=cut_off,
             extras=bool(body) and splits and any(e.has_extras for e in with_guests),
             guests=tuple(guests),
             more_guests=any(each.more_guests for each in with_guests),

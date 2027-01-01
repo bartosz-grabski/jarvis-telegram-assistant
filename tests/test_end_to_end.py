@@ -11,6 +11,7 @@ from pathlib import Path
 
 import google.auth
 import httpx
+import pytest
 from anthropic import APITimeoutError
 from google.auth.credentials import AnonymousCredentials
 from scripts.check_phrases import show_to_read, try_all, try_phrase
@@ -36,6 +37,7 @@ from tests.fakes import (
     FakeCalendar,
     FakeDrive,
     FakeTelegram,
+    http_error,
     make_pdf,
     plant_sheets,
 )
@@ -518,6 +520,104 @@ async def test_a_new_event():
     assert event["end"]["dateTime"] == "2026-12-28T15:00:00+01:00"
     assert bot.google.writes == [("insert", "none")]
     assert bot.telegram.texts == ["Added the dentist on Monday at 14:00."]
+
+
+class Died(BaseException):
+    """The process ends here, so nothing after this runs."""
+
+
+def die() -> None:
+    raise Died
+
+
+async def stuck_report(bot: Bot, words: str) -> str:
+    """What the owner reads after a request during which the process dies."""
+    with pytest.raises(Died):
+        await bot.say(words)
+    before = len(bot.telegram.texts)
+    bot.clock.now += timedelta(minutes=10)
+    await bot.tick()
+    await bot.tick()
+    [said] = bot.telegram.texts[before:]
+    return said
+
+
+NEW_EVENT = {"title": "Dentist", "start": "2026-12-28T14:00"}
+
+
+async def test_an_event_saved_just_before_the_process_died_is_not_denied():
+    bot = Bot(reply(call("1", "create_event", **NEW_EVENT)))
+    bot.google.after["insert"] = [die]
+    said = await stuck_report(bot, "add the dentist on Monday at 14")
+    assert len(bot.google.events_by_id) == 1
+    assert "The new event Dentist may have been saved. Please check the calendar." in said
+    assert "No files were changed" not in said
+
+
+async def test_what_was_done_before_such_an_event_is_named_too():
+    bot = Bot(
+        reply(
+            water("1", "D10", "2026-12-22"),
+            call("2", "create_event", title="Lunch", start="2026-12-28T12:00"),
+            call("3", "create_event", **NEW_EVENT),
+        )
+    )
+    bot.google.after["insert"] = [lambda: None, die]
+    said = await stuck_report(bot, "watered the calathea, and add lunch and the dentist")
+    assert "Saved: Plants, Sheet1: D10" in said
+    assert "Created the event Lunch" in said
+    assert "The new event Dentist may have been saved. Please check the calendar." in said
+    assert "Lunch may have" not in said
+
+
+async def series_change(start: str, scope: str, **fields) -> Bot:
+    """About to change a weekly series, as far as the process lives."""
+    bot = Bot()
+    times = ("2026-12-28T14:00:00+01:00", "2026-12-28T15:00:00+01:00")
+    bot.google.add("c1", "s", *times, recurrence=["RRULE:FREQ=WEEKLY;COUNT=4"], summary="Yoga")
+    series = bot.google.events_by_id["s"]
+    event = bot.google._find(start)
+    seen = version(*(from_google("c1", each) for each in (event, series)))
+    given = {"calendar": 1, "id": start, "version": seen, "scope": scope} | fields
+    bot.claude.replies = [reply(call("1", "change_event") | {"input": given})]
+    return bot
+
+
+@pytest.mark.parametrize("scope", ["this", "all"])
+async def test_a_change_saved_just_before_the_process_died_is_not_denied(scope):
+    bot = await series_change("s_20270104T130000Z", scope, title="Course")
+    bot.google.after["patch"] = [die]
+    said = await stuck_report(bot, "rename yoga")
+    assert "The change to the event Yoga may have been saved. Please check the calendar." in said
+    assert "No files were changed" not in said
+
+
+@pytest.mark.parametrize("step", ["insert", "patch"])
+async def test_a_split_during_which_the_process_died_says_that_both_series_may_exist(step):
+    bot = await series_change("s_20270104T130000Z", "following", title="Course")
+    bot.google.after[step] = [die]
+    said = await stuck_report(bot, "rename yoga from 4 January on")
+    assert "may have been saved" in said and "Please check the calendar" in said
+    assert "The old and new series may both be there from 2027-01-04." in said
+
+
+async def test_an_event_that_was_refused_or_recorded_is_not_in_doubt_later():
+    for refused in (True, False):
+        later = call("2", "list_events", first_day="2026-12-28", last_day="2026-12-28")
+        bot = Bot(reply(call("1", "create_event", **NEW_EVENT), later))
+        bot.google.before["list"] = [die]
+        bot.google.before["insert"] = [http_error(400)] if refused else []
+        said = await stuck_report(bot, "add the dentist on Monday at 14")
+        assert "may have been" not in said
+        assert ("No files were changed." in said) == refused
+        assert ("Created the event Dentist" in said) != refused
+
+
+async def test_reading_the_calendar_puts_nothing_in_doubt():
+    bot = Bot(reply(call("1", "list_events", first_day="2026-12-28", last_day="2026-12-28")))
+    bot.google.before["list"] = [die]
+    said = await stuck_report(bot, "what is on Monday?")
+    assert said.endswith("at step: list_events.\nNo files were changed.")
 
 
 async def test_a_reminder_follows_an_event_that_moves():

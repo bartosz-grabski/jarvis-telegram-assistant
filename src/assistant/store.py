@@ -54,7 +54,10 @@ class Store(Protocol):
     async def set_step(self, run_id: str, step: str) -> None: ...
 
     async def record_action(self, run_id: str, text: str) -> None:
-        """Add to the run's `actions`. Does nothing if the run doesn't exist."""
+        """Add to the run's `actions` and clear `unsure`. Does nothing if the run doesn't exist."""
+
+    async def set_unsure(self, run_id: str, text: str) -> None:
+        """Set the run's `unsure`. Does nothing if the run doesn't exist."""
 
     async def request_stop(self, run_id: str) -> None:
         """Does nothing if the run doesn't exist."""
@@ -431,6 +434,11 @@ class MemoryStore:
     async def record_action(self, run_id: str, text: str) -> None:
         if run_id in self._docs["runs"]:
             self._docs["runs"][run_id]["actions"].append(text)
+            self._docs["runs"][run_id]["unsure"] = ""
+
+    async def set_unsure(self, run_id: str, text: str) -> None:
+        if run_id in self._docs["runs"]:
+            self._docs["runs"][run_id]["unsure"] = text
 
     async def request_stop(self, run_id: str) -> None:
         if run_id in self._docs["runs"]:

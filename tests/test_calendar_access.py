@@ -1,6 +1,8 @@
 """scripts/calendar_access_test.py, on a calendar in memory."""
 
+from collections.abc import Callable
 from datetime import UTC, datetime
+from itertools import count
 from typing import Any
 
 import pytest
@@ -53,7 +55,7 @@ def test_the_wrong_permission_is_explained(role):
 
 def test_cancelled_events_do_not_count():
     gone = {"id": "old", "status": "cancelled"}
-    assert len(check(FakeCalendar(events=[gone]), "test")) == 7
+    assert len(check(FakeCalendar(events=[gone]), "test")) == 12
     assert len(check_guest(FakeCalendar(events=[gone, GUEST_EVENT]), "test")) == 3
 
 
@@ -87,6 +89,11 @@ def test_everything_is_answered_and_nothing_is_left_behind():
         "not listed under its old ID; the old ID gives status cancelled",
         "it went back to the series' time",
         "it is gone (status cancelled)",
+        "yes",
+        "yes",
+        "yes",
+        "yes",
+        "yes",
     ]
 
 
@@ -100,7 +107,7 @@ def test_a_broken_connection_keeps_the_answers_so_far():
     calendar = FakeCalendar(fail_on="instances", error=TimeoutError())
     found = list(answers(check(calendar, "test")).values())
     assert found == ["yes", "yes", "yes", "refused with status 409"] + (
-        ["couldn't tell (TimeoutError)"] * 3
+        ["couldn't tell (TimeoutError)"] * 8
     )
     assert calendar.events_by_id == {}
 
@@ -140,7 +147,87 @@ def test_a_failed_change_means_the_feature_cannot_work():
 def test_an_ignored_if_match_is_only_reported():
     findings = check(FakeCalendar(ignores_etags=True), "test")
     assert all(f.ok for f in findings)
-    assert [f.answer for f in findings if "If-Match" in f.question] == ["no", "no"]
+    assert [f.answer for f in findings if "outdated" in f.question] == ["no"] * 3
+
+
+ETAG, CHANGE, OLD, FILTER, ID = (
+    "Does an occurrence that was never changed on its own keep its etag?",
+    "Can it be changed with If-Match and that etag?",
+    "Is a change of it with an outdated If-Match refused?",
+    "Is it found by its original start?",
+    "Is its ID the series' ID and its original start?",
+)
+
+
+def after(calendar: FakeCalendar, name: str, change: Callable[[Any], Any]) -> None:
+    """Change what Google answers to a call, but not what it holds."""
+    real = getattr(calendar, name)
+
+    def call(**request: Any) -> FakeCalendarRequest:
+        answer = real(**request)
+
+        def run(headers: dict) -> Any:
+            answer.headers |= headers
+            return change(answer.execute())
+
+        return FakeCalendarRequest(run)
+
+    setattr(calendar, name, call)
+
+
+def test_an_etag_that_differs_with_each_read_is_reported():
+    calendar, numbers = FakeCalendar(), count()
+    after(calendar, "get", lambda event: event | {"etag": f"read {next(numbers)}"})
+    found = answers(check(calendar, "test"))
+    assert found[ETAG] == "no"
+    assert found[CHANGE] == "no, it was refused with status 412"
+    assert calendar.events_by_id == {}
+
+
+def test_a_change_of_an_occurrence_that_is_not_saved_is_reported():
+    calendar = FakeCalendar()
+
+    def forget(event: dict) -> dict:
+        return {k: v for k, v in event.items() if k != "location" or "_" not in event["id"]}
+
+    after(calendar, "get", forget)
+    assert answers(check(calendar, "test"))[CHANGE] == "no, it wasn't saved"
+
+
+@pytest.mark.parametrize(
+    ("give", "expected"),
+    [(lambda page: page | {"items": []}, "no, it gives 0 events"), (None, "no, it gives 4 events")],
+)
+def test_a_filter_that_does_not_work_is_reported(give, expected):
+    calendar = FakeCalendar()
+    instances = calendar.instances
+
+    def filtered(originalStart: str = "", **request: Any) -> FakeCalendarRequest:
+        plain = instances(**request)
+        if not originalStart or give is None:
+            return plain
+        return FakeCalendarRequest(lambda _: give(plain.execute()))
+
+    calendar.instances = filtered
+    assert answers(check(calendar, "test"))[FILTER] == expected
+
+
+def test_another_form_of_ids_is_reported_without_an_id(capsys):
+    calendar = FakeCalendar()
+    made = []
+    insert, occurrences = calendar.insert, calendar._occurrences
+
+    def note(**request: Any) -> FakeCalendarRequest:
+        made.append(request["body"]["id"])
+        return insert(**request)
+
+    calendar.insert = note
+    calendar._occurrences = lambda id: [e | {"id": e["id"] + "x"} for e in occurrences(id)]
+    findings = check(calendar, "secret-calendar-id")
+    show(findings)
+    assert answers(findings)[ID] == "no"
+    said = capsys.readouterr()
+    assert made and not any(id in said.out + said.err for id in [*made, "secret-calendar-id"])
 
 
 GUEST_EVENT = {

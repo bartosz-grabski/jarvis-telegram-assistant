@@ -147,7 +147,11 @@ class FirestoreStore:
 
     async def record_action(self, run_id: str, text: str) -> None:
         with suppress(NotFound):
-            await self._runs.document(run_id).update({"actions": _append(text)})
+            await self._runs.document(run_id).update({"actions": _append(text), "unsure": ""})
+
+    async def set_unsure(self, run_id: str, text: str) -> None:
+        with suppress(NotFound):
+            await self._runs.document(run_id).update({"unsure": text})
 
     async def request_stop(self, run_id: str) -> None:
         with suppress(NotFound):

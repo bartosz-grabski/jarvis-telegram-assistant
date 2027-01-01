@@ -831,6 +831,47 @@ async def test_a_cut_off_deletion_of_an_event_is_reported_once(
     assert google.writes == []
 
 
+async def test_checking_cut_off_buttons_has_one_time_limit(
+    store, sheets, telegram, clock, google, monkeypatch
+):
+    """Each look can take several calls to Google, and there can be several buttons."""
+    looked = []
+
+    async def slow(calendars, calendar_id, event_id):
+        looked.append(event_id)
+        await asyncio.sleep(0.15)
+        return None, None
+
+    monkeypatch.setattr(Calendars, "find_with_series", slow)
+    monkeypatch.setattr(Calendars, "find", lambda *_: slow(*_))
+    calendars = Calendars(google, ["c1"], "bot@example.com", 15, WARSAW)
+    limits = Limits(google_call=0.2)
+    schedules = Schedules(store, sheets, telegram, clock, limits, zone=WARSAW, calendars=calendars)
+    later = clock.now + timedelta(hours=24)
+    for id in "abc":
+        # A split, for which three events are read.
+        request = PendingEvent(
+            id, "change", "following", "c1", "e", "1", f"Yoga {id}", {"summary": "x"}, False,
+            later, series_id="s", split="2027-01-04",
+        )  # fmt: skip
+        await store.save_event_request(request)
+        await store.claim_event_request(id, "approved", clock.now)
+    clock.now += timedelta(minutes=6)
+    started = time_of_loop()
+    await schedules.tick()
+    assert time_of_loop() - started < 0.4
+    assert looked
+    assert len(telegram.sent) == 3
+    for text, _ in telegram.sent:
+        assert "I couldn't confirm whether Yoga" in text and "check the calendar" in text
+    await schedules.tick()
+    assert len(telegram.sent) == 3
+
+
+def time_of_loop() -> float:
+    return asyncio.get_running_loop().time()
+
+
 async def test_cut_off_done_on_a_reminder_is_quiet(schedules, store, telegram, clock):
     await store.save_schedule(reminder(clock.now))
     await schedules.tick()

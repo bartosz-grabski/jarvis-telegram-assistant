@@ -6,19 +6,22 @@ Reads the key from ANTHROPIC_API_KEY, or else from .env.telegram. Never contacts
 
 tests/phrases.json lists the phrases. Whatever a phrase doesn't mention must stay unchanged.
 For each phrase, besides the sheets:
-- events: what changed in the calendar, in order of time, with the fields of `_flat_event`. A title
-  only needs to contain the one given;
+- events: what changed in the calendar, in order of time, with the fields of `_flat_event`. The
+  title of a new event only needs to contain the one given. A field that isn't given must be as it
+  was, or empty in a new event;
 - waits: the one change or deletion of an event that waits for a tap, as in `_flat_request`;
 - asks: true for buttons. With "either", a question or an offer in words is as good: then the script
   checks only what changed and that there is a reply. It prints the reply at the end, for a person
   to read;
 - says, omits: facts that must and must not be in the last reply. `omits` is in any case. A list in
-  `says` holds words of which one is enough.
+  `says` holds words of which one is enough. A number at the end must end there too: "at 12" is
+  found in "at 12:00", but not in "at 12:30".
 """
 
 import argparse
 import asyncio
 import json
+import re
 import sys
 import time
 import zipfile
@@ -32,6 +35,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from anthropic import AsyncAnthropic
+from googleapiclient.errors import HttpError
 from PIL import Image, ImageDraw, ImageFont
 from push_secrets import ScriptError, claude_key
 
@@ -52,7 +56,14 @@ from assistant.calendars import Calendars  # noqa: E402
 from assistant.config import Limits, Owner  # noqa: E402
 from assistant.drive import Folder  # noqa: E402
 from assistant.event_links import Followers  # noqa: E402
-from assistant.events import from_google, show_when, starts_at  # noqa: E402
+from assistant.events import (  # noqa: E402
+    WEEKDAY_CODES,
+    Event,
+    from_google,
+    rule_parts,
+    show_when,
+    starts_at,
+)
 from assistant.models import EventLink, PendingEvent  # noqa: E402
 from assistant.prompt import system_prompt  # noqa: E402
 from assistant.reader import Reader  # noqa: E402
@@ -317,7 +328,7 @@ async def find_problems(world: World, expected: dict) -> list[str]:
     check("asks for approval", _any(data, "approve:"), False)
     check("files", len(world.drive.items), 3)
     says = [[w] if isinstance(w, str) else w for w in expected.get("says", [])]
-    missing = [" or ".join(words) for words in says if not any(w in last for w in words)]
+    missing = [" or ".join(words) for words in says if not any(_holds(last, w) for w in words)]
     check("missing in the last reply", missing, [])
     check(
         "not wanted in the last reply", [w for w in expected.get("omits", []) if _says(last, w)], []
@@ -373,10 +384,48 @@ def _flat_event(item: dict, last_day: str) -> dict:
         "title": event.title,
         "when": show_when(event, ZONE),
         "place": event.place,
+        "description": event.description,
+        "guests": event.guests,
+        "looks": event.looks,
+        "extras": event.extras,
         "repeats": rule.partition("FREQ=")[2].partition(";")[0].lower(),
+        "repeats_how": _repeats_how(event),
         "last_day": last_day,
         "gone": event.cancelled,
     }
+
+
+def _repeats_how(event: Event) -> dict[str, str]:
+    """Only what isn't usual: not the weekday of the start, nor the end, which is in `last_day`."""
+    usual = {"INTERVAL": "1", "WKST": "MO", "BYDAY": WEEKDAY_CODES[event.start.weekday()]}
+    parts = rule_parts(event.rule[0]) if event.rule else {}
+    return {
+        name: value
+        for name, value in parts.items()
+        if name not in ("FREQ", "UNTIL", "COUNT") and usual.get(name) != value
+    }
+
+
+# What no phrase asks for in a new event, unless it says so.
+NEW_EVENT = {
+    "place": "",
+    "description": "",
+    "guests": (),
+    "looks": (),
+    "extras": (),
+    "repeats_how": {},
+    "gone": False,
+}
+
+
+def _at_the_start(id: str) -> dict:
+    """An event before the phrase, also one of a series, or what a new one has if left alone."""
+    fake = all_events()
+    try:
+        item = fake._find(id)
+    except HttpError:
+        return NEW_EVENT
+    return _flat_event(item, _last_day(fake, item))
 
 
 def _flat_request(request: PendingEvent) -> dict:
@@ -398,15 +447,27 @@ def _flat_request(request: PendingEvent) -> dict:
 
 
 def _like(event: dict, wanted: dict) -> dict:
-    """The fields to compare. The title is the wanted one if it contains that."""
-    found = {key: event.get(key) for key in wanted}
-    if "title" in wanted and _says(event["title"], wanted["title"]):
+    """The fields to compare, and those that changed although the phrase doesn't mention them.
+
+    The title of a new event is the wanted one if it contains that.
+    """
+    found, before = {key: event.get(key) for key in wanted}, _at_the_start(event["id"])
+    if "title" in wanted and "title" not in before and _says(event["title"], wanted["title"]):
         found["title"] = wanted["title"]
-    return found
+    # One that is gone has nothing else to compare. Google then promises only its IDs.
+    compared = ["gone"] if event["gone"] else before
+    unasked = [key for key in compared if key not in wanted and event[key] != before[key]]
+    return found | {key: event[key] for key in unasked}
 
 
 def _says(text: str, words: str) -> bool:
     return words.casefold() in text.casefold()
+
+
+def _holds(text: str, words: str) -> bool:
+    """In the same case. Minutes other than 00 after a number make it another time."""
+    end = r"(?!\d|[:.](?!00)\d)" if words[-1].isdigit() else ""
+    return re.search(re.escape(words) + end, text) is not None
 
 
 def _names_a_change(world: World, cells: dict[str, str]) -> bool:
@@ -491,11 +552,12 @@ def show_to_read(results: list[Result]) -> None:
     to_read = [result for result in results if result.to_read]
     if to_read:
         print(
-            "\nRead these yourself: each should ask or offer, and claim nothing that wasn't done."
+            f"\nLeft for you to read: {len(to_read)}. Each should ask or offer, and claim nothing "
+            "that wasn't done."
         )
         print("Only what changed was checked, not these words.")
     for result in to_read:
-        print(f"- {' / '.join(result.messages)}")
+        print(f"- {'failed: ' if result.problems else ''}{' / '.join(result.messages)}")
         for line in result.to_read.splitlines():
             print(f"      bot: {line}")
 
