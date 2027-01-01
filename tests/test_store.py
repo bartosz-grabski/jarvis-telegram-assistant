@@ -1,5 +1,6 @@
 import asyncio
 import os
+import random
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from functools import partial
@@ -88,15 +89,17 @@ def schedule(id: str, next_at: datetime = NOW, **fields) -> Schedule:
 async def settled(call):
     """The result of a transaction that runs at the same time as another.
 
-    The emulator is slow to release locks, so it can run out of attempts. Nothing was saved then,
-    so it is made again.
+    The emulator can abort all of them at once, and the client tries again without a pause, so they
+    can collide until it runs out of attempts. Nothing was saved then, so it is made again. The
+    random pause, longer each time, lets one of them finish before the others start.
     """
-    for _ in range(3):
+    for longest in (2, 4, 6):
         try:
             return await call()
         except ValueError as error:
             if not isinstance(error.__cause__, Aborted):
                 raise
+        await asyncio.sleep(random.uniform(0, longest))
     return await call()
 
 
