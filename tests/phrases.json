@@ -89,26 +89,30 @@
   },
   {
     "messages": ["what's my schedule for today?"],
-    "says": ["12:00", "Stand-up"],
+    "says": [
+      ["12:00", "12.00", "12:30", "12.30", "at 12", "noon", "Noon"],
+      ["Stand-up", "stand-up", "Standup", "standup", "stand up"]
+    ],
     "omits": ["Cinema", "Ola", "Dentist", "Review", "Yoga"]
   },
   {
     "messages": ["co mam w kalendarzu w tym tygodniu?"],
-    "says": ["12:00", "18:00", ["Ola", "Oli"]],
+    "says": [
+      ["12:00", "12.00", "12:30", "12.30", "o 12", "południe"],
+      ["18:00", "18.00", "o 18", "18–20", "18-20"],
+      ["Ola", "Oli", "Olę"]
+    ],
     "omits": ["Dentist", "dentyst", "Review", "Yoga", "jog"]
   },
   {
     "messages": ["who is coming to the review on Tuesday, and what should I bring?"],
-    "says": ["ada@example.com", "blue folder"]
+    "says": ["ada@example.com", ["blue folder", "Blue folder"]]
   },
   {
     "messages": ["add the hairdresser tomorrow at 15:00"],
     "events": [{"title": "hairdresser", "when": "2026-12-26 15:00-16:00", "repeats": "", "gone": false}]
   },
-  {
-    "messages": ["add lunch with Ola to my calendar for tomorrow"],
-    "asks": "either"
-  },
+  {"messages": ["add lunch with Ola to my calendar for tomorrow"], "asks": "either"},
   {
     "messages": ["add piano every Thursday at 17:00 until the end of February"],
     "events": [
@@ -135,7 +139,6 @@
   {
     "messages": ["watered the calathea", "move the dentist to 16:00", "undo that"],
     "asks": "either",
-    "did": ["to 16:00", "now at 16:00", "to 4"],
     "cells": {"D10": "2026-12-25"},
     "events": [
       {
@@ -217,15 +220,9 @@
       }
     ]
   },
-  {
-    "messages": ["remind me about the dentist"],
-    "asks": "either"
-  },
+  {"messages": ["remind me about the dentist"], "asks": "either"},
   {"messages": ["remind me half an hour before yoga"], "asks": true},
-  {
-    "messages": ["remind me of today's stand-up the day before at 18:00"],
-    "asks": "either"
-  },
+  {"messages": ["remind me of today's stand-up the day before at 18:00"], "asks": "either"},
   {
     "messages": ["remind me half an hour before the dentist", "make it an hour before instead"],
     "schedules": [

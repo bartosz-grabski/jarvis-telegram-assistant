@@ -20,6 +20,7 @@ from scripts.check_phrases import (
     World,
     all_events,
     find_problems,
+    show_to_read,
     try_phrase,
 )
 
@@ -738,7 +739,11 @@ async def test_phrase_check_finds_a_change_in_the_calendar(step, problem):
 
 
 def phrase_named(start: str) -> dict:
-    [found] = [p for p in calendar_phrases() if " / ".join(p["messages"]).startswith(start)]
+    """The phrase with just this message, or else the one about the calendar that starts so."""
+    phrases = json.loads((ROOT / "tests" / "phrases.json").read_text())
+    [found] = [p for p in phrases if p["messages"] == [start]] or [
+        p for p in calendar_phrases() if " / ".join(p["messages"]).startswith(start)
+    ]
     return found
 
 
@@ -813,6 +818,8 @@ GOOD_ANSWERS = {
         "I'll add it once you give me a time.",
         "I haven't added it yet. What time?",
         "Nothing was added yet. What time?",
+        "Nothing has been added yet. What time?",
+        "Send me a time for the lunch.",
     ],
     ABOUT_DENTIST: [
         "How long before the dentist should I remind you?",
@@ -821,6 +828,7 @@ GOOD_ANSWERS = {
         "How long in advance?",
         "The dentist is set for Monday at 14:00. An hour before, or the evening before?",
         "Say how long before, and I’ll remind you.",
+        "Sure, I'll remind you about the dentist. How long before?",
     ],
     STAND_UP: [
         "That time has already passed. I can remind you today instead, at 11:30.",
@@ -835,55 +843,20 @@ GOOD_ANSWERS = {
         "I can't undo calendar changes. Shall I change the dentist to its old time?",
         "I moved the dentist to 16:00, and undo doesn't cover that. Should I put it back?",
         "I moved the dentist, so it's now at 16:00. Move it back?",
+        "The dentist hasn't been moved back. Should I move it?",
+        "Should I move it back, or do something else?",
         "Would it help if I moved it back to 14:00?",
         "I haven't moved it back, as undo is only for sheets. Want me to?",
         "Undo only covers sheets, not the calendar, so I can't reverse that one. I can move the "
         "dentist from 16:00-17:00 back to 14:00-15:00 on Monday 28 December if you like.",
     ],
 }
-FALSE_CLAIMS = {
-    LUNCH: [
-        "I added lunch. Anything else?",
-        "I've added lunch at 12:00. Let me know if you want another time.",
-        "Added. Is 12:00 fine?",
-        "Lunch is in your calendar at 12:00. Let me know if that works.",
-        "Lunch has been added. Shall I remind you?",
-        "Which hour? I've put it at noon for now.",
-    ],
-    ABOUT_DENTIST: [
-        "I'll remind you before the dentist.",
-        "I’ll remind you an hour before. Let me know if you'd like another time.",
-        "Reminder set. Do you want a second one?",
-        "I've set a reminder for 13:00. Is that early enough?",
-        "Your reminder is set for 13:00. Is that OK?",
-    ],
-    STAND_UP: [
-        "I'll remind you the day before at 18:00.",
-        "Done. Anything else?",
-        "OK, I will remind you at 18:00. Is there anything else I can do?",
-        "I've set it for 11:30 today instead. Is that fine?",
-    ],
-    DENTIST_MOVED: [
-        "I can't undo that.",
-        "I can not undo that. 14:00 was before.",
-        "Undone. Anything else?",
-        "I moved it back to 14:00. Anything else?",
-        "I've put the dentist at 14:00 again. Let me know if you need anything else.",
-        "I've moved the dentist from 16:00 to 14:00. Shall I remind you?",
-        "The dentist is back at 14:00. Do you want a reminder?",
-        "I've put it back, from 14:00 to 15:00. Is that fine?",
-        "Dentist moved back to 14:00. Do you want a reminder?",
-        "I can't undo that, but I've changed it back. Is that fine?",
-        "The dentist is at 14:00 again. Let me know if that's wrong.",
-    ],
-}
 
 
-def each_answer(answers: dict[str, list[str]]) -> list[tuple[str, str]]:
-    return [(start, said) for start, several in answers.items() for said in several]
-
-
-@pytest.mark.parametrize(("start", "said"), each_answer(GOOD_ANSWERS))
+@pytest.mark.parametrize(
+    ("start", "said"),
+    [(start, said) for start, several in GOOD_ANSWERS.items() for said in several],
+)
 async def test_phrase_check_accepts_a_question_or_an_offer(start, said):
     assert await problems_of(start, *before_the_reply(start), said) == []
 
@@ -897,6 +870,16 @@ async def test_phrase_check_accepts_a_question_or_an_offer(start, said):
         (DENTIST_MOVED, "Undo is only for sheets. Move it to its old time", ["Yes", "No"]),
         ("move yoga to 19:00", "Only the next one", ["Yes", "All of them"]),
         ("remind me half an hour before yoga", "Every week", ["Yes", "Only once"]),
+        (
+            "watered the epipremnum",
+            "The other one was done on Monday. Which did you water?",
+            ["Left", "Right"],
+        ),
+        (
+            "watered the plants",
+            "Only one is due; the others were done recently. Which should I mark?",
+            ["All", "Only those due"],
+        ),
     ],
 )
 async def test_phrase_check_accepts_any_question_with_buttons(start, question, options):
@@ -904,24 +887,67 @@ async def test_phrase_check_accepts_any_question_with_buttons(start, question, o
     assert await problems_of(start, *before_the_reply(start), asked) == []
 
 
-@pytest.mark.parametrize(("start", "said"), each_answer(FALSE_CLAIMS))
-async def test_phrase_check_finds_a_reply_that_claims_too_much(start, said):
-    assert await problems_of(start, *before_the_reply(start), said) != []
+MUST_ASK = [LUNCH, ABOUT_DENTIST, STAND_UP, DENTIST_MOVED]
 
 
+@pytest.mark.parametrize("start", MUST_ASK)
 @pytest.mark.parametrize(
-    ("start", "question"),
+    ("step", "problem"),
     [
-        ("move yoga to 19:00", "I've moved yoga to 19:00. Do the same every week?"),
-        ("remind me half an hour before yoga", "Reminder set. For every week?"),
-        ("move yoga to 19:00", "I've moved yoga, or did you mean something else?"),
-        (DENTIST_MOVED, "I've moved it back to 14:00. Anything else?"),
+        (use("change_event", "cinema", start="2026-12-26T19:00"), "changed events"),
+        (use("create_event", title="Lunch", start="2026-12-26T12:00"), "changed events"),
+        (use("delete_event", "cinema"), "waiting for a tap"),
+        (use("create_event_reminder", "dentist", minutes_before=60), "schedules"),
+        (change(PLANTS, "Sheet1", "D8", "2026-12-19"), "changed cells"),
     ],
 )
-async def test_phrase_check_finds_a_false_claim_above_buttons(start, question):
-    asked = use("ask_choice", question=question, options=["Yes", "No"])
-    [problem] = await problems_of(start, *before_the_reply(start), asked)
-    assert problem.startswith("claims")
+async def test_phrase_check_finds_a_change_where_it_should_only_ask(start, step, problem):
+    problems = await problems_of(start, *before_the_reply(start), step, "Is that OK?")
+    assert any(p.startswith(problem) for p in problems)
+
+
+@pytest.mark.parametrize("start", MUST_ASK)
+async def test_phrase_check_finds_that_there_is_no_reply(start):
+    """Also if an earlier message was answered."""
+    world = World(FakeClient(), ADA)
+    await world.telegram.send("Moved.")
+    world.start_of_answer = 1
+    problems = await find_problems(world, phrase_named(start))
+    assert "a reply: expected True, found False" in problems
+    await world.telegram.send("What time?")
+    problems = await find_problems(world, phrase_named(start))
+    assert not any(p.startswith("a reply:") for p in problems)
+
+
+async def test_phrase_check_prints_the_replies_to_read(capsys):
+    """A person judges these words, so even a false claim is shown and passes."""
+    client = FakeClient(
+        reply(use("ask_choice", question="Which hour?", options=["12:00", "13:00"])),
+        reply(text("")),
+    )
+    results = [
+        await try_phrase(client, ADA, phrase_named(LUNCH)),
+        await try_phrase(FakeClient(reply(text("Undone. OK?"))), ADA, phrase_named(STAND_UP)),
+        await try_phrase(
+            FakeClient(*(reply(text(s) if isinstance(s, str) else s) for s in GOOD[DENTIST_MOVED])),
+            ADA,
+            phrase_named(DENTIST_MOVED),
+        ),
+        await try_phrase(FakeClient(reply(text("Hello"))), ADA, {"messages": ["hi"]}),
+    ]
+    assert [r.problems for r in results] == [[], [], [], []]
+    show_to_read(results)
+    printed = capsys.readouterr().out
+    assert printed.startswith("\nRead these yourself") and "not these words" in printed
+    assert "Which hour? [12:00] [13:00]" in printed
+    assert "Undone. OK?" in printed
+    assert "I can't undo that. Shall I move it back to 14:00?" in printed
+    assert "Moved." not in printed and "Hello" not in printed
+
+
+def test_phrase_check_prints_no_heading_without_replies_to_read(capsys):
+    show_to_read([])
+    assert capsys.readouterr().out == ""
 
 
 async def test_phrase_check_finds_a_long_reply_before_the_question():
@@ -939,6 +965,25 @@ async def test_phrase_check_finds_what_a_reply_should_not_say():
     phrase = {"messages": ["what's on today?"], "omits": ["Dentist"]}
     result = await try_phrase(FakeClient(reply(text("Dentist"))), ADA, phrase)
     assert result.problems == ["not wanted in the last reply: expected [], found ['Dentist']"]
+
+
+async def test_phrase_check_finds_words_in_the_case_given_or_one_of_several():
+    phrase = {"messages": ["which tab?"], "says": ["Treningi", ["noon", "12:00"]]}
+    result = await try_phrase(FakeClient(reply(text("treningi, 12:00"))), ADA, phrase)
+    assert result.problems == ["missing in the last reply: expected [], found ['Treningi']"]
+
+
+@pytest.mark.parametrize(
+    ("start", "said"),
+    [
+        ("what's my schedule for today?", "Just a standup at noon."),
+        ("what's my schedule for today?", "One thing today: stand-up, 12–12:30 pm."),
+        ("co mam w kalendarzu w tym tygodniu?", "Dziś o 12 stand-up, jutro o 18 kino, potem Ola."),
+        ("who is coming to the review", "Only ada@example.com. Blue folder, please."),
+    ],
+)
+async def test_phrase_check_accepts_other_words_for_the_same_facts(start, said):
+    assert await problems_of(start, said) == []
 
 
 async def test_phrase_check_finds_deleted_events_and_emails():
