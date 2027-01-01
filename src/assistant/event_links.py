@@ -15,8 +15,7 @@ from assistant.models import EventLink, Notice, Schedule
 from assistant.schedules import sent_schedule, with_schedule
 from assistant.store import Store
 
-FOLLOW_SECONDS = 30  # for everything here
-LEASE_SECONDS = 20  # of it, for a tick that is at work
+FOLLOW_SECONDS = 30  # for everything here, also waiting for a tick that is at work
 TRIES = 5
 
 
@@ -51,19 +50,20 @@ class Followers:
     ) -> None:
         """Raises if one of them couldn't be saved. The arguments are described at `Follow`."""
 
+        waited = tries = 0
         async with asyncio.timeout(FOLLOW_SECONDS):
-            for _ in range(LEASE_SECONDS):
-                if not any(self._is_held(s) for s in await self._left(series, new_id)):
-                    break
-                await self._sleep(1)
-            left = await self._left(series, new_id)
-            for _ in range(TRIES):
+            while left := await self._left(series, new_id):
+                if any(self._is_held(each) for each in left):
+                    if waited == FOLLOW_SECONDS:
+                        raise TimeoutError
+                    waited += 1
+                    await self._sleep(1)
+                    continue
+                if tries == TRIES:
+                    raise RuntimeError("The reminders kept changing")
+                tries += 1
                 for each in left:
                     await self._save(calendars, each, first, series, new_id)
-                left = await self._left(series, new_id)
-                if not left:
-                    return
-        raise RuntimeError("The reminders kept changing")
 
     async def _left(self, series: Event, new_id: str) -> list[_Linked]:
         """Those about this series that don't know the new one yet."""
@@ -88,7 +88,10 @@ class Followers:
     async def _save(
         self, calendars: Calendars, each: _Linked, first: Event, series: Event, new_id: str
     ) -> None:
-        """Does nothing if someone else changed, used or cancelled it since it was read."""
+        """Does nothing if someone else changed, used or cancelled it since it was read.
+
+        Nor if a tick has taken it since.
+        """
         link, record = each.link, each.record
         others = {link.series_id, *link.split_off} - {series.id}
         found = [await calendars.find(link.calendar_id, id) for id in sorted(others)]
@@ -99,7 +102,12 @@ class Followers:
             await self._store.replace_rows(record, with_schedule(record.rows[:-1], sent))
             return
         await self._store.move_schedule(
-            record.id, record.next_at, record.next_at, event=followed, read=link
+            record.id,
+            record.next_at,
+            record.next_at,
+            event=followed,
+            read=link,
+            free_at=self._clock(),
         )
 
 

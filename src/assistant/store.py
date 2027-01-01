@@ -186,13 +186,16 @@ class Store(Protocol):
         next_at: datetime | None,
         event: EventLink | None = None,
         read: EventLink | None = None,
+        free_at: datetime | None = None,
     ) -> bool:
         """Set the next run and end the lease, or delete the schedule if `next_at` is None.
 
         An `event` replaces the saved link in the same write. Without it, that stays as it is.
         `read` is the link that the caller read before. It is needed with `event`, and to delete
         a schedule that has a link, so that nobody undoes what someone else saved since.
-        False, with nothing changed, if it is gone or no longer has the expected time or that link.
+        `free_at` is the present time, for a caller that must leave it alone while a tick holds it.
+        False, with nothing changed, if it is gone or held, or no longer has the expected time or
+        that link.
         """
 
     async def update_schedule(self, id: str, **changes: Any) -> Schedule | None:
@@ -311,9 +314,15 @@ def move_update(
     next_at: datetime | None,
     event: EventLink | None,
     read: EventLink | None,
+    free_at: datetime | None = None,
 ) -> Doc | None:
-    """The change that moves a schedule, or None if it is gone, was moved or has another link."""
+    """The change that moves a schedule, or None if it is gone, was moved or has another link.
+
+    With `free_at`, also None if someone holds it at that time.
+    """
     if doc is None or doc["next_at"] != expected:
+        return None
+    if free_at and _is_held(doc, free_at):
         return None
     if not read and (event or (next_at is None and doc.get("event"))):
         raise ValueError("A link can only be replaced or deleted by whoever read it")
@@ -335,9 +344,13 @@ def lease_update(doc: Doc | None, now: datetime, seconds: int) -> Doc | None:
     """The change that leases a schedule, or None if it isn't due or is already held."""
     if doc is None or doc["next_at"] > now:
         return None
-    if doc["lease_until"] and doc["lease_until"] > now:
+    if _is_held(doc, now):
         return None
     return {"lease_until": (now + timedelta(seconds=seconds)).astimezone(UTC)}
+
+
+def _is_held(doc: Doc, now: datetime) -> bool:
+    return bool(doc["lease_until"]) and doc["lease_until"] > now
 
 
 def lease_reply_update(doc: Doc | None, now: datetime, seconds: int) -> Doc | None:
@@ -634,9 +647,10 @@ class MemoryStore:
         next_at: datetime | None,
         event: EventLink | None = None,
         read: EventLink | None = None,
+        free_at: datetime | None = None,
     ) -> bool:
         doc = self._docs["schedules"].get(id)
-        update = move_update(doc, expected_next_at, next_at, event, read)
+        update = move_update(doc, expected_next_at, next_at, event, read, free_at)
         if update is None:
             return False
         if next_at is None:

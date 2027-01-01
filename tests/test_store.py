@@ -718,6 +718,23 @@ async def test_event_link_is_saved_only_over_the_one_that_was_read(store):
     assert await store.schedules() == []
 
 
+async def test_a_split_is_not_saved_while_a_tick_holds_the_schedule(store):
+    old, split = event_link(split_off={}), event_link()
+    await store.save_schedule(schedule("s1", kind="event_reminder", event=old))
+    save = partial(store.move_schedule, "s1", NOW, event=split, read=old)
+    [held] = await store.lease_due(NOW, 60)
+    assert not await save(NOW, free_at=NOW + timedelta(seconds=59))
+    assert await store.schedules() == [held]
+    # The tick itself still can, which ends the lease.
+    sent = replace(old, paused=True)
+    assert await store.move_schedule("s1", NOW, NOW, event=sent, read=old)
+    assert await store.move_schedule("s1", NOW, NOW, event=split, read=sent, free_at=NOW)
+    # A tick that died holds it only until its lease ends.
+    await store.lease_due(NOW, 60)
+    ended = NOW + timedelta(seconds=60)
+    assert await store.move_schedule("s1", NOW, NOW, event=old, read=split, free_at=ended)
+
+
 async def test_event_link_saved_before_a_field_was_added_counts_as_the_one_read(store):
     link = event_link(split_off={}, series_zone="")
     doc = to_doc(schedule("s1", kind="event_reminder", event=link))

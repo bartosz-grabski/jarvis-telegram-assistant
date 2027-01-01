@@ -10,12 +10,12 @@ from typing import Any
 
 import pytest
 
-from assistant.calendars import CalendarClosed, Calendars
+from assistant.calendars import CalendarClosed, Calendars, TryAgain
 from assistant.event_links import Followers
 from assistant.event_reminders import after_look, skip_passed
 from assistant.events import from_google
 from assistant.models import EventLink, Schedule
-from assistant.schedules import HANDLED, NotSaved, Schedules
+from assistant.schedules import HANDLED, LEASE_SECONDS, NotSaved, Schedules
 from assistant.store import MemoryStore
 from assistant.telegram import TelegramError
 from tests.fakes import WARSAW, FakeCalendar, FakeTelegram, http_error
@@ -805,14 +805,51 @@ async def test_the_wait_for_a_tick_that_never_ends_is_bounded(world):
     await world.remind("s", every=True)
     world.clock.now = at("01-04 13:30")
     [leased] = await world.store.lease_due(world.clock.now, 120)
-    assert await split(world, THIRD) == "saved"
+    with pytest.raises(TryAgain, match="Nothing was changed"):
+        await split(world, THIRD)
     assert sum(world.waited) <= 30
-    # What that tick then saves loses, so the split stays followed.
-    assert not await world.store.move_schedule(
+    assert world.google.writes == [] and await world.store.schedules() == [leased]
+    # What that tick then saves is kept, so it doesn't send its reminder again.
+    assert await world.store.move_schedule(
         "r-s", leased.next_at, at("01-04 13:35"), event=leased.event, read=leased.event
     )
-    [kept] = await world.store.schedules()
-    assert len(kept.event.split_off) == 1
+    assert await split(world, THIRD) == "saved"
+
+
+async def test_a_tick_that_starts_just_before_the_split_is_saved_sends_once(world, monkeypatch):
+    """After the check that no tick is at work, and with the message already on its way."""
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True)
+    await world.until("01-04 13:29")
+    move, send = world.store.move_schedule, world.telegram.send
+    sending, sent = asyncio.Event(), asyncio.Event()
+    ticks = []
+
+    async def slow(*args: Any) -> int:
+        sending.set()
+        await sent.wait()
+        return await send(*args)
+
+    async def tick_first(*args: Any, **options: Any) -> bool:
+        monkeypatch.setattr(world.store, "move_schedule", move)
+        ticks.append(asyncio.create_task(world.tick("01-04 13:30")))
+        await sending.wait()
+        return await move(*args, **options)
+
+    async def finish(_: float) -> None:
+        sent.set()
+        await ticks[0]
+
+    monkeypatch.setattr(world.telegram, "send", slow)
+    monkeypatch.setattr(world.store, "move_schedule", tick_first)
+    monkeypatch.setattr(world.calendars._follow, "_sleep", finish)
+    assert await split(world, THIRD) == "saved"
+    sent.set()
+    await ticks[0]
+    assert [when for when, _ in await world.until("01-06 14:35", 5)] == [
+        "01-05 13:30", "01-06 14:30",
+    ]  # fmt: skip
+    assert len(world.telegram.texts) == 3
 
 
 async def test_a_split_during_a_look_is_seen_by_the_next_tick(world):
@@ -965,6 +1002,7 @@ async def test_a_split_during_the_tap(world, every, monkeypatch):
 
 
 async def test_a_split_just_before_the_message_is_sent(world, monkeypatch):
+    """The tick took so long that its hold on the reminder ended, so the split didn't wait."""
     world.yoga("FREQ=DAILY")
     await world.remind("s", every=True)
     await world.until("01-04 13:29")
@@ -972,6 +1010,7 @@ async def test_a_split_just_before_the_message_is_sent(world, monkeypatch):
 
     async def split_then_save(notice: Any) -> None:
         monkeypatch.setattr(world.store, "save_notice", save)
+        world.clock.now += timedelta(seconds=LEASE_SECONDS)
         await split(world, T1)
         await save(notice)
 

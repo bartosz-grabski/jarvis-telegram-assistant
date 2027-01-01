@@ -394,12 +394,15 @@ class FirestoreStore:
         next_at: datetime | None,
         event: EventLink | None = None,
         read: EventLink | None = None,
+        free_at: datetime | None = None,
     ) -> bool:
         ref = self._schedules.document(id)
 
         @async_transactional
         async def move(tx: AsyncTransaction) -> bool:
-            update = move_update(await _read(ref, tx), expected_next_at, next_at, event, read)
+            update = move_update(
+                await _read(ref, tx), expected_next_at, next_at, event, read, free_at
+            )
             if update is None:
                 return False
             if next_at is None:
