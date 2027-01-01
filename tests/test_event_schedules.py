@@ -1031,6 +1031,126 @@ async def test_links_saved_at_the_last_try_are_enough(world, monkeypatch):
     assert await split(world, THIRD) == "saved" and len(tries) == 5
 
 
+# One message about several events
+
+T2 = "s_20270105T130000Z"
+AT_14, AT_18 = "Reminder: Yoga at 14:00", "Reminder: Yoga at 18:00"
+
+
+async def two_were_sent(world: World) -> None:
+    """Yoga on 5 January at 14:00, and the one of the 6th, moved by hand to the 5th at 18:00."""
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True, days_before=0, at=time(8))
+    world.move(THIRD, "01-05 18:00", "01-05 19:00")
+    assert await world.until("01-05 08:00", 5) == [("01-05 08:00", f"{AT_14}\n{AT_18}")]
+
+
+async def test_snooze_brings_back_every_event_of_the_message(world):
+    await two_were_sent(world)
+    assert await world.snooze() == "I'll remind you on 2027-01-05 09:00."
+    assert await world.snooze() == HANDLED
+    sent = await world.until("01-05 23:00", 5)
+    assert sorted(sent) == [("01-05 09:00", AT_14), ("01-05 09:00", AT_18)]
+    assert await world.saved() == ["r-s"]
+
+
+async def test_each_of_several_snoozed_events_is_read_again(world):
+    await two_were_sent(world)
+    await world.snooze()
+    world.google.cancel(T2)
+    world.google.moved[THIRD]["location"] = "Side St"
+    first, second = sorted(text for _, text in await world.until("01-05 23:00", 5))
+    assert "can't find Yoga at 14:00" in first and second == f"{AT_18}, Side St"
+
+
+async def test_one_of_several_snoozed_events_that_moves_is_left_to_the_original(world):
+    await two_were_sent(world)
+    await world.snooze()
+    world.move(THIRD, "01-07 18:00", "01-07 19:00")
+    assert await world.until("01-05 23:00", 5) == [("01-05 09:00", AT_14)]
+    assert ("01-07 08:00", f"{AT_14}\n{AT_18}") in await world.until("01-07 08:00", 5)
+
+
+async def test_snooze_says_what_happens_to_each_event(world):
+    await two_were_sent(world)
+    notice = world.notice()
+    world.clock.now = at("01-05 13:30")
+    world.google.cancel(THIRD)
+    gone, later = sorted((await world.schedules.snooze(notice)).splitlines())
+    assert "can't find Yoga at 18:00" in gone
+    assert later == "Yoga at 14:00: I'll remind you on 2027-01-05 14:00."
+    assert await world.saved() == ["r-s", f"snooze-{notice}"]
+
+
+async def test_snooze_of_events_that_start_at_different_times(world):
+    await two_were_sent(world)
+    world.clock.now = at("01-05 13:30")
+    assert (await world.snooze()).splitlines() == [
+        "Yoga at 14:00: I'll remind you on 2027-01-05 14:00.",
+        "Yoga at 18:00: I'll remind you on 2027-01-05 14:30.",
+    ]
+    assert await world.until("01-05 18:30", 5) == [("01-05 14:00", AT_14), ("01-05 14:30", AT_18)]
+
+
+async def test_snooze_of_several_events_while_google_is_down(world):
+    await two_were_sent(world)
+    world.google._fail_on = "get"
+    assert await world.snooze() == "I'll remind you on 2027-01-05 09:00."
+    sent = await world.until("01-05 09:00", 5)
+    assert sorted(text for _, text in sent) == [f"{AT_14}\n{UNCHECKED}", f"{AT_18}\n{UNCHECKED}"]
+
+
+async def test_snooze_keeps_the_button_if_one_of_several_events_is_not_known(world):
+    await two_were_sent(world)
+    world.clock.now = at("01-05 14:01")
+    world.google._fail_on = "get"
+    with pytest.raises(NotSaved, match="again"):
+        await world.snooze()
+    assert await world.saved() == ["r-s"]
+    world.google._fail_on = ""
+    started, later = (await world.snooze()).splitlines()
+    assert "Yoga at 14:00 has already started" in started and "Yoga at 18:00: I'll" in later
+
+
+@pytest.mark.parametrize("snoozed", [False, True])
+async def test_several_events_are_followed_into_a_new_series(world, snoozed):
+    await two_were_sent(world)
+    await world.store.delete_schedule("r-s")
+    if snoozed:
+        await world.snooze()
+    await split(world, T2)
+    if not snoozed:
+        assert await world.snooze() == "I'll remind you on 2027-01-05 09:00."
+    # The new series doesn't know that one of them was moved by hand.
+    assert sorted(await world.until("01-05 23:00", 5)) == [
+        ("01-05 09:00", AT_15),
+        ("01-05 09:00", "Reminder: Yoga on 2027-01-06 at 15:00"),
+    ]
+
+
+async def test_events_that_the_message_named_with_one_line_come_back_as_one(world):
+    world.yoga("FREQ=DAILY")
+    await world.remind("s", every=True, days_before=0, at=time(8))
+    world.move(THIRD, "01-05 14:00", "01-05 15:00")
+    assert await world.until("01-05 08:00", 5) == [("01-05 08:00", AT_14)]
+    await world.snooze()
+    assert await world.until("01-05 23:00", 5) == [("01-05 09:00", AT_14)]
+
+
+async def test_a_message_saved_with_only_the_first_event_still_works(world):
+    """As before there was one for each."""
+    await two_were_sent(world)
+    notice = world.store._docs["notices"][world.notice()]
+    notice["rows"] = notice["rows"][:1]
+    assert notice["rows"][0].keys() == {
+        "file_id", "tab", "name", "name_cell", "done_cell", "done_value",
+    }  # fmt: skip
+    await world.store.delete_schedule("r-s")
+    await split(world, T2)
+    assert await world.snooze() == "I'll remind you on 2027-01-05 09:00."
+    assert await world.until("01-05 23:00", 5) == [("01-05 09:00", AT_15)]
+
+
 # A snoozed copy and its original: one of them always says what happened, and only one
 
 

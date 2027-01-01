@@ -491,10 +491,10 @@ async def test_the_rows_of_a_notice_are_replaced_only_as_they_were_read(store):
     assert not await store.replace_rows(read, [notice_row("c")])
     # A tap that read the old rows doesn't use them.
     copy = schedule("snooze-n1", LATER)
-    assert await store.claim_notice("n1", NOW, copy, read=read.rows) is None
+    assert await store.claim_notice("n1", NOW, [copy], read=read.rows) is None
     assert await store.schedules() == []
     now = await store.get_notice("n1")
-    assert await store.claim_notice("n1", NOW, copy, read=now.rows)
+    assert await store.claim_notice("n1", NOW, [copy], read=now.rows)
     assert not await store.replace_rows(now, [notice_row("c")])
     assert not await store.replace_rows(Notice("gone", "s1", [], LATER), [])
     assert (await store.get_notice("n1")).rows == [notice_row("b")]
@@ -575,15 +575,17 @@ async def test_finishing_a_missing_claim_does_nothing(store):
     assert not await store.finish_claim(Notice("gone", "s1", [], LATER, True, NOW))
 
 
-async def test_notice_claim_saves_the_snoozed_copy(store):
-    copy = schedule("snooze-n1", NOW + timedelta(hours=1))
+async def test_notice_claim_saves_the_snoozed_copies(store):
+    later = NOW + timedelta(hours=1)
+    copies = [schedule("snooze-n1", later), schedule("snooze-n1-2", later)]
     await store.save_notice(Notice("n1", "s1", [], LATER))
-    assert await store.claim_notice("n1", NOW, copy)
-    assert await store.schedules() == [copy]
+    assert await store.claim_notice("n1", NOW, copies)
+    assert await store.schedules() == copies
     assert await store.unfinished_claims(LATER, 300) == []
-    # A second tap must not bring it back once it was sent or cancelled.
-    await store.delete_schedule("snooze-n1")
-    assert await store.claim_notice("n1", NOW, copy) is None
+    # A second tap must not bring them back once they were sent or cancelled.
+    for copy in copies:
+        await store.delete_schedule(copy.id)
+    assert await store.claim_notice("n1", NOW, copies) is None
     assert await store.schedules() == []
 
 

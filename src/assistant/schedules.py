@@ -6,7 +6,7 @@ When an event reminder is due, and what it says, is worked out in event_reminder
 import asyncio
 import logging
 from calendar import monthrange
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from uuid import uuid4
@@ -30,11 +30,13 @@ from assistant.event_reminders import (
     after_look,
     after_snooze,
     is_settled,
+    known_name,
     one_of,
     said_at_the_end,
     snooze,
     without_look,
 )
+from assistant.events import Event
 from assistant.logs import describe_error
 from assistant.models import (
     CellChange,
@@ -220,7 +222,7 @@ class Schedules:
             lines.append(f"Reminder: {schedule.text or schedule.title}")
         rows = due.rows if due else []
         # With only unreadable dates there is nothing to mark as done.
-        buttons = await self._buttons(schedule, rows, now) if rows or not due else None
+        buttons = await self._buttons([schedule], rows, now) if rows or not due else None
         await self._announce(schedule, now, "\n".join(lines), buttons)
         return next_at
 
@@ -245,13 +247,14 @@ class Schedules:
             logger.warning("A note was not saved: %s", type(error).__name__)
 
     async def _buttons(
-        self, schedule: Schedule, rows: list[NoticeRow], now: datetime
+        self, sent: list[Schedule], rows: list[NoticeRow], now: datetime
     ) -> list[list[Button]]:
+        """`sent` is the schedule, or for events a copy for each one that the message names."""
         expires_at = now + timedelta(hours=self._limits.approval_hours)
-        notice = Notice(uuid4().hex, schedule.id, with_schedule(rows, schedule), expires_at)
+        notice = Notice(uuid4().hex, sent[0].id, with_schedules(rows, sent), expires_at)
         # Saved first, because a button can be tapped as soon as it arrives.
         await self._store.save_notice(notice)
-        later = ("Tomorrow", "tomorrow") if schedule.check else ("Snooze", "snooze")
+        later = ("Tomorrow", "tomorrow") if sent[0].check else ("Snooze", "snooze")
         return [[Button("Done", f"done:{notice.id}"), Button(later[0], f"{later[1]}:{notice.id}")]]
 
     async def _report_broken(self, schedule: Schedule, now: datetime, error: Exception) -> datetime:
@@ -422,11 +425,8 @@ class Schedules:
         """
         buttons = None
         if step.sent:
-            events, series = (linked.events, linked.series) if linked else ([], [])
-            event = next((each for each in events if each.id == step.sent[0]), None)
-            one = one_of(step.link or schedule.event, event, self._zone, series)
-            one = replace(one, snooze_of=schedule.event.snooze_of or schedule.id)
-            buttons = await self._buttons(replace(schedule, event=one), [], now)
+            named = [replace(schedule, event=one) for one in self._named(schedule, step, linked)]
+            buttons = await self._buttons(named, [], now)
         # After the buttons were saved. A split then sees either them or that this one is held off.
         current = await self._find(schedule.id)
         if not current or (current.next_at, current.event) != (schedule.next_at, schedule.event):
@@ -441,6 +441,18 @@ class Schedules:
                 await self._store.save_reply(Reply(f"event:{uuid4().hex}", text, now, now))
         return True
 
+    def _named(self, schedule: Schedule, step: Step, linked: Linked | None) -> list[EventLink]:
+        """A link for each line of the reminder, the soonest first."""
+        events, series = (linked.events, linked.series) if linked else ([], [])
+        found = {each.id: each for each in events}
+        links = {}
+        for id in step.sent:
+            one = one_of(step.link or schedule.event, found.get(id), self._zone, series)
+            one = replace(one, snooze_of=schedule.event.snooze_of or schedule.id)
+            # Two events with the same line were named only once.
+            links.setdefault((one.title, one.place, one.starts_at, one.all_day), one)
+        return list(links.values())
+
     async def _snooze_event(self, notice: Notice, now: datetime) -> str:
         for _ in range(SNOOZE_TRIES):
             if notice.used or notice.expires_at <= now:
@@ -453,31 +465,45 @@ class Schedules:
 
     async def _try_snooze(self, notice: Notice, now: datetime) -> str:
         """Empty if the notice is no longer as it was read, and nothing was saved."""
-        schedule = sent_schedule(notice)
-        link: EventLink = schedule.event  # to the one event that the message was about
-        events = None
+        sent = sent_schedules(notice)  # one for each event that the message named
+        looks = _Looks(asyncio.Semaphore(LOOKS_AT_ONCE), asyncio.get_running_loop().time())
+        read = await asyncio.gather(*(self._read_again(notice, s, now, looks) for s in sent))
+        original = await self._find(sent[0].event.snooze_of)
+        known = original.event if original else None
+        copies, lines = [], []
+        for schedule, events in zip(sent, read, strict=True):
+            found = snooze(schedule.event, events, now + SNOOZE, now, self._zone, known)
+            if found is None:
+                raise NotSaved(
+                    "I couldn't read the event in Google Calendar. Tap the button to try again."
+                )
+            if isinstance(found, str):
+                lines.append(found)
+                continue
+            link, until = found
+            id = f"snooze-{notice.id}" + (f"-{len(copies) + 1}" if copies else "")
+            copies.append(replace(schedule, id=id, next_at=until, lease_until=None, event=link))
+            lines.append(f"{known_name(link, now, self._zone)}: {self._later(until)}")
+        claimed = await self._store.claim_notice(notice.id, now, copies, read=notice.rows)
+        if not claimed:
+            return ""
+        if not copies:
+            await self._finish(claimed)
+        # The names are only needed if the events differ.
+        if len(copies) == len(sent) and len({copy.next_at for copy in copies}) == 1:
+            return self._later(copies[0].next_at)
+        return "\n".join(lines)
+
+    async def _read_again(
+        self, notice: Notice, schedule: Schedule, now: datetime, looks: _Looks
+    ) -> list[Event] | None:
+        """None if that failed."""
         try:
-            events = (await self._look(link, now)).events
+            async with asyncio.timeout_at(looks.started + LOOKS_SECONDS), looks.free:
+                return (await self._look(schedule.event, now)).events
         except Exception as error:
             self._log_unread(f"Snooze {notice.id}", error)
-        original = await self._find(link.snooze_of)
-        known = original.event if original else None
-        found = snooze(link, events, now + SNOOZE, now, self._zone, known)
-        if found is None:
-            raise NotSaved(
-                "I couldn't read the event in Google Calendar. Tap the button to try again."
-            )
-        if isinstance(found, str):
-            claimed = await self._store.claim_notice(notice.id, now, read=notice.rows)
-            if claimed:
-                await self._finish(claimed)
-            return found if claimed else ""
-        link, until = found
-        copy = replace(
-            schedule, id=f"snooze-{notice.id}", next_at=until, lease_until=None, event=link
-        )
-        claimed = await self._store.claim_notice(notice.id, now, copy, read=notice.rows)
-        return self._later(until) if claimed else ""
+            return None
 
     # Cut off work and undelivered replies
 
@@ -677,7 +703,7 @@ class Schedules:
             notice = await self._store.get_notice(id)
             if notice is None:
                 return await self._postpone(id, until, now)
-            sent = sent_schedule(notice)
+            sent = sent_schedules(notice)[0]
             if sent.event:
                 return await self._snooze_event(notice, now)
             until = until or self._snooze_until(sent, now)
@@ -692,7 +718,7 @@ class Schedules:
                 copy = replace(
                     sent, id=f"snooze-{id}", next_at=until, repeat=None, lease_until=None
                 )
-                claimed = await self._store.claim_notice(id, now, copy)
+                claimed = await self._store.claim_notice(id, now, [copy])
         except NotSaved:
             raise
         except Exception as error:
@@ -716,18 +742,21 @@ class Schedules:
         return f"I'll remind you on {self._show(at)}."
 
 
-def with_schedule(rows: list[NoticeRow], schedule: Schedule) -> list[NoticeRow]:
-    """With a last row without a file, holding the schedule: a one-off is deleted once sent."""
-    copy = _schedule_json.dump_json(schedule).decode()
+def with_schedules(rows: list[NoticeRow], sent: Sequence[Schedule]) -> list[NoticeRow]:
+    """With last rows without a file, holding the schedules: a one-off is deleted once sent."""
+    copies = [_schedule_json.dump_json(schedule).decode() for schedule in sent]
     return [
         *rows,
-        NoticeRow(file_id="", tab="", name="", name_cell="", done_cell="", done_value=copy),
+        *(
+            NoticeRow(file_id="", tab="", name="", name_cell="", done_cell="", done_value=copy)
+            for copy in copies
+        ),
     ]
 
 
-def sent_schedule(notice: Notice) -> Schedule:
-    """The schedule that `with_schedule` put into the notice's rows."""
-    return _schedule_json.validate_json(notice.rows[-1].done_value)
+def sent_schedules(notice: Notice) -> list[Schedule]:
+    """Those that `with_schedules` put into the notice's rows. More than one only for events."""
+    return [_schedule_json.validate_json(r.done_value) for r in notice.rows if not r.file_id]
 
 
 def _column(cell: str) -> str:

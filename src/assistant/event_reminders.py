@@ -230,7 +230,7 @@ def without_look(link: EventLink, now: datetime, zone: ZoneInfo, closed: bool) -
         return Step([], link, min(next_look, link.remind_at))
 
     texts, sent, said = [], (), frozenset()
-    name = _known_name(link, now, zone)
+    name = known_name(link, now, zone)
     if waits and now < _known_close(link, zone):
         texts = [f"{_reminder(name, link.place)}\n{UNCHECKED}"]
         sent, said = (link.event_id,), frozenset({_known_key(link)})
@@ -299,10 +299,10 @@ def snooze(
     over = _closes(link.starts_at, link.all_day, now - LOOK_EVERY, zone)
     start = link.starts_at if link.all_day and link.starts_at > now else over
     if over <= now:
-        started = f"{_known_name(link, now, zone)} has already started."
+        started = f"{known_name(link, now, zone)} has already started."
         return None if events is None else started
     if left:
-        return f"It has moved: {_known_name(link, now, zone)}. I'll remind you again for that."
+        return f"It has moved: {known_name(link, now, zone)}. I'll remind you again for that."
     return link, min(until.astimezone(UTC), start)
 
 
@@ -344,7 +344,7 @@ def after_snooze(
         return Step([_not_there(known, now, zone)], None, None)
     if found:
         link = _showing(link, found[0])
-    name = _known_name(link, now, zone)
+    name = known_name(link, now, zone)
     since = now - LOOK_EVERY if told else due.astimezone(UTC)
     if _closes(link.starts_at, link.all_day, since, zone) <= now:
         return Step([f"{name} has {NOT_IN_TIME}"], None, None)
@@ -592,7 +592,7 @@ def _name(found: _Found, now: datetime, zone: ZoneInfo) -> str:
     return _named(found.event.title, found.start, found.event.all_day, now, zone)
 
 
-def _known_name(link: EventLink, now: datetime, zone: ZoneInfo) -> str:
+def known_name(link: EventLink, now: datetime, zone: ZoneInfo) -> str:
     title = link.title or "an event"
     if link.starts_at is None:
         return title
@@ -614,7 +614,7 @@ def _too_late(missed: list[_Found], now: datetime, zone: ZoneInfo) -> str:
 
 
 def _not_there(link: EventLink, now: datetime, zone: ZoneInfo) -> str:
-    name = _known_name(link, now, zone)
+    name = known_name(link, now, zone)
     return f"I can't find {name} any more. It was probably cancelled or deleted."
 
 

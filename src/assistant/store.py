@@ -152,10 +152,10 @@ class Store(Protocol):
         self,
         id: str,
         now: datetime,
-        copy: Schedule | None = None,
+        copies: Sequence[Schedule] = (),
         read: list[NoticeRow] | None = None,
     ) -> Notice | None:
-        """None if used or expired. A snoozed copy is saved with the claim, which finishes it.
+        """None if used or expired. Snoozed copies are saved with the claim, which finishes it.
 
         With `read`, also None if it no longer has those rows.
         """
@@ -596,13 +596,14 @@ class MemoryStore:
         self,
         id: str,
         now: datetime,
-        copy: Schedule | None = None,
+        copies: Sequence[Schedule] = (),
         read: list[NoticeRow] | None = None,
     ) -> Notice | None:
-        finished = copy is not None
+        finished = bool(copies)
         notice = self._claim(Notice, id, "used", False, True, now, finished, read=read)
-        if notice and copy:
-            self._save("schedules", copy)
+        if notice:
+            for copy in copies:
+                self._save("schedules", copy)
         return notice
 
     async def finish_claim(self, claimed: Claimed) -> bool:

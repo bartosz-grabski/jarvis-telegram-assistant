@@ -111,7 +111,7 @@ class FirestoreStore:
         taken: Any,
         now: datetime,
         finished: bool = False,
-        copy: Schedule | None = None,
+        copies: Sequence[Schedule] = (),
         tap: str = "",
         read: list[NoticeRow] | None = None,
     ) -> T | None:
@@ -124,7 +124,7 @@ class FirestoreStore:
             if update is None:
                 return None
             tx.update(ref, update)
-            if copy:
+            for copy in copies:
                 tx.set(self._schedules.document(copy.id), to_doc(copy))
             return from_doc(cls, doc | update)
 
@@ -342,11 +342,11 @@ class FirestoreStore:
         self,
         id: str,
         now: datetime,
-        copy: Schedule | None = None,
+        copies: Sequence[Schedule] = (),
         read: list[NoticeRow] | None = None,
     ) -> Notice | None:
-        finished = copy is not None
-        return await self._claim(Notice, id, "used", False, True, now, finished, copy, read=read)
+        finished = bool(copies)
+        return await self._claim(Notice, id, "used", False, True, now, finished, copies, read=read)
 
     async def finish_claim(self, claimed: Claimed) -> bool:
         ref = self._db.collection(CLAIMED_IN[type(claimed)]).document(claimed.id)

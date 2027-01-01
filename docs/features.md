@@ -139,7 +139,7 @@ Until you tap, nothing changes and nobody is emailed. Then Jarvis reads the even
 - **If the event is cancelled,** the reminder is removed and one message says so. If only one event of a series is cancelled, a reminder for every event goes on to the next in silence. When a series ends, one message says that too.
 - **If the event started before Jarvis could remind you,** for example because the calendar was closed to it, one message says so.
 - **If you change this and following events with Jarvis,** the reminder goes on with the new series.
-- **Done** only confirms. **Snooze** sends the reminder again in an hour, or when the event starts if that is sooner. Jarvis reads the event again first. If it is gone or has started, it says so instead. If it has moved, the reminder comes at the new time.
+- **Done** only confirms. **Snooze** sends the reminder again in an hour, or when the event starts if that is sooner. Jarvis reads the event again first. If it is gone or has started, it says so instead. If it has moved, the reminder comes at the new time. If one message named several events, each of them comes back in a message of its own.
 - **If Google can't be reached,** the reminder comes at the last known time, and says that the time couldn't be checked. If the calendar is no longer shared or listed, the next reminder still comes that way. Then it pauses, says so once, and goes on when Jarvis can open the calendar again.
 
 Jarvis looks at these events about every 5 minutes, and again just before it sends a reminder. This doesn't use Claude. "Which reminders do I have?" lists them too, and "Remind me an hour before instead" changes the time.
