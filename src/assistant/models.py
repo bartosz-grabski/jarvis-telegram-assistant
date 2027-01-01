@@ -74,6 +74,7 @@ class PendingFile:
     expires_at: datetime
     status: RequestStatus = "waiting"
     claimed_at: datetime | None = None
+    failed_taps: list[str] = field(default_factory=list)  # as for PendingEvent
 
 
 @dataclass

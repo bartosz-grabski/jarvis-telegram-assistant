@@ -237,12 +237,13 @@ class Chat:
             return Answer(popup=EXPIRED)
         return Answer("Cancelled. Nothing was changed.")
 
-    async def _create(self, id: str, _: Incoming) -> Answer:
-        request = await self._store.claim_file_request(id, "approved", self._clock())
+    async def _create(self, id: str, incoming: Incoming) -> Answer:
+        tap = incoming.callback_id or ""
+        request = await self._store.claim_file_request(id, "approved", self._clock(), tap)
         if request is None:
-            return Answer(popup=EXPIRED)
+            return self._not_claimed(await self._store.get_file_request(id), tap)
         # If this never ends, /tick finds the unfinished claim and tells the user.
-        answer = await self._create_file(request)
+        answer = await self._create_file(request, tap)
         await self._finish(request)
         return answer
 
@@ -253,33 +254,35 @@ class Chat:
         except Exception as error:
             log.warning("Button %s was not closed: %s", claimed.id, type(error).__name__)
 
-    async def _create_file(self, request: PendingFile) -> Answer:
+    async def _create_file(self, request: PendingFile, tap: str) -> Answer:
         try:
             file = await self._creator.create_sheet(request.name, request.headers)
         except SignInNeeded as error:
-            return await self._not_created(request, str(error))
+            return await self._not_created(request, tap, str(error))
         except HeadersNotSaved as error:
             log.warning("Headers of a new sheet were not saved")
             return Answer(f"{error} {_link(error.file.id)}")
         except Exception as error:
             log.warning("Create %s failed: %s", request.id, type(error).__name__)
             if isinstance(error, HttpError) and error.status_code < 500:
-                return await self._not_created(request, "Google refused to create the sheet.")
+                reason = "Google refused to create the sheet."
+                return await self._not_created(request, tap, reason)
             return Answer(
                 f"I couldn't confirm whether {request.name} was created. "
                 "Please check the folder before asking again."
             )
         return Answer(f"Created {file.name}. {_link(file.id)}")
 
-    async def _not_created(self, request: PendingFile, reason: str) -> Answer:
+    async def _not_created(self, request: PendingFile, tap: str, reason: str) -> Answer:
         """Nothing exists yet, so the button can work again."""
-        await self._store.save_file_request(replace(request, status="waiting", claimed_at=None))
-        return Answer(f"{reason} Nothing was created. You can tap Create again.", keep_buttons=True)
+        save = self._store.save_file_request(_put_back(request, tap))
+        return await self._try_again(save, request.id, f"{reason} Nothing was created.", "Create")
 
-    async def _change(self, id: str, _: Incoming) -> Answer:
+    async def _change(self, id: str, incoming: Incoming) -> Answer:
         request = await self._store.claim_file_request(id, "cancelled", self._clock())
         if request is None:
-            return Answer(popup=EXPIRED)
+            known = await self._store.get_file_request(id)
+            return self._not_claimed(known, incoming.callback_id or "")
         # Named here because Claude may see only this message, in a new chat.
         columns = ", ".join(request.headers)
         return Answer(f"What should I change in the new sheet {request.name} ({columns})?")
@@ -289,7 +292,7 @@ class Chat:
         tap = incoming.callback_id or ""
         request = await self._store.claim_event_request(id, "approved", self._clock(), tap)
         if request is None:
-            return await self._not_claimed(id, tap)
+            return self._not_claimed(await self._store.get_event_request(id), tap)
         # If this never ends, /tick finds the unfinished claim and tells the user.
         try:
             answer = Answer(await self._calendars.carry_out(request))
@@ -301,9 +304,8 @@ class Chat:
         await self._finish(request)
         return answer
 
-    async def _not_claimed(self, id: str, tap: str) -> Answer:
+    def _not_claimed(self, known: PendingEvent | PendingFile | None, tap: str) -> Answer:
         """For a tap that does nothing. The buttons stay as long as they may work again."""
-        known = await self._store.get_event_request(id)
         if known is None:
             return Answer(popup=EXPIRED)
         # After a failed tap that Telegram delivers again, the buttons must still work.
@@ -318,21 +320,24 @@ class Chat:
 
     async def _not_carried_out(self, request: PendingEvent, tap: str, reason: str) -> Answer:
         """Nothing was sent, so the button can work again, until the same time as before."""
-        failed = [*request.failed_taps, tap]
+        save = self._store.save_event_request(_put_back(request, tap))
+        return await self._try_again(save, request.id, reason, request.labels[0])
+
+    async def _try_again(self, save: Awaitable[None], id: str, reason: str, label: str) -> Answer:
+        """`save` puts the request back. Without that, the button can't work again."""
         try:
-            await self._store.save_event_request(
-                replace(request, status="waiting", claimed_at=None, failed_taps=failed)
-            )
+            await save
         except Exception as error:
-            log.warning("Button %s was not put back: %s", request.id, type(error).__name__)
+            log.warning("Button %s was not put back: %s", id, type(error).__name__)
             return Answer(f"{reason} Ask me again if you still want it.")
-        return Answer(f"{reason} You can tap {request.labels[0]} again.", keep_buttons=True)
+        return Answer(f"{reason} You can tap {label} again.", keep_buttons=True)
 
     async def _keep(self, id: str, incoming: Incoming) -> Answer:
         """Keep for a deletion, and Cancel for a change."""
         request = await self._store.claim_event_request(id, "cancelled", self._clock())
         if request is None:
-            return await self._not_claimed(id, incoming.callback_id or "")
+            known = await self._store.get_event_request(id)
+            return self._not_claimed(known, incoming.callback_id or "")
         # Not "Cancelled", which could be read as the event being cancelled.
         done = "deleted" if request.action == "delete" else "changed"
         text = f"{request.title} stays as it is. Nothing was {done}."
@@ -373,6 +378,12 @@ class Chat:
             return Answer(popup="That request has already ended.")
         await self._store.request_stop(id)
         return Answer(popup="Stopping.")
+
+
+def _put_back[T: (PendingEvent, PendingFile)](request: T, tap: str) -> T:
+    """Waiting again after a tap that did nothing, until the same time as before."""
+    failed = [*request.failed_taps, tap]
+    return replace(request, status="waiting", claimed_at=None, failed_taps=failed)
 
 
 def _answer(prompt: Prompt, option: str) -> str:

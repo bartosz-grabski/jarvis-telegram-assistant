@@ -119,8 +119,13 @@ class Store(Protocol):
 
     async def save_file_request(self, request: PendingFile) -> None: ...
 
-    async def claim_file_request(self, id: str, to: Decision, now: datetime) -> PendingFile | None:
-        """None unless waiting and unexpired."""
+    async def claim_file_request(
+        self, id: str, to: Decision, now: datetime, tap: str = ""
+    ) -> PendingFile | None:
+        """None unless waiting and unexpired. Also None if `tap` is one of its failed ones."""
+
+    async def get_file_request(self, id: str) -> PendingFile | None:
+        """Used and expired ones too."""
 
     async def save_event_request(self, request: PendingEvent) -> None: ...
 
@@ -551,10 +556,14 @@ class MemoryStore:
     async def save_file_request(self, request: PendingFile) -> None:
         self._save("pending_files", request)
 
-    async def claim_file_request(self, id: str, to: Decision, now: datetime) -> PendingFile | None:
-        return self._claim(
-            PendingFile, id, "status", "waiting", to, now, finished=to == "cancelled"
-        )
+    async def claim_file_request(
+        self, id: str, to: Decision, now: datetime, tap: str = ""
+    ) -> PendingFile | None:
+        finished = to == "cancelled"
+        return self._claim(PendingFile, id, "status", "waiting", to, now, finished, tap)
+
+    async def get_file_request(self, id: str) -> PendingFile | None:
+        return self._get("pending_files", PendingFile, id)
 
     async def save_event_request(self, request: PendingEvent) -> None:
         self._save("pending_events", request)

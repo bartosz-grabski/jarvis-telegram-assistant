@@ -534,6 +534,8 @@ async def test_create_tapped_twice_makes_one_file(world):
     assert world.creator.created == [("Books", ["title", "author"])]
     [text] = world.telegram.texts
     assert "Created Books" in text and "new-id" in text
+    # The first was finished before the second one looked.
+    assert world.telegram.answered[-1].startswith(EXPIRED) and world.telegram.cleared == [7, 7]
 
 
 @pytest.mark.parametrize("error", [SignInNeeded(), http_error(403)])
@@ -545,8 +547,64 @@ async def test_create_can_be_tapped_again_if_nothing_was_made(world, error):
     assert world.telegram.cleared == []
 
     world.creator.error = None
+    # Telegram can deliver the failed tap again, after the owner read that nothing was created.
     await world.tap("create:f")
+    assert len(world.creator.created) == 1 and world.telegram.cleared == []
+    await world.tap("create:f", id="second")
     assert "Created Books" in world.telegram.texts[-1]
+    assert len(world.creator.created) == 2 and world.telegram.cleared == [7]
+
+
+@pytest.mark.parametrize("other", ["create", "change"])
+@pytest.mark.parametrize("error", [None, SignInNeeded()])
+async def test_a_tap_during_a_create_keeps_the_buttons_if_it_fails(
+    world, monkeypatch, other, error
+):
+    await file_request(world)
+    create = world.creator.create_sheet
+
+    async def tapped_again(name, headers) -> DriveFile:
+        monkeypatch.setattr(world.creator, "create_sheet", create)
+        await world.tap(f"{other}:f", id="during")
+        return await create(name, headers)
+
+    monkeypatch.setattr(world.creator, "create_sheet", tapped_again)
+    world.creator.error = error
+    await world.tap("create:f", id="first")
+    assert world.telegram.answered == [BUSY, ""] and len(world.creator.created) == 1
+    [text] = world.telegram.texts
+    assert ("tap Create again" in text) == bool(error)
+    assert world.telegram.cleared == ([] if error else [7])
+    # Once it is created, both buttons are finished.
+    world.creator.error = None
+    for name in ("create", "create", "change"):
+        await world.tap(f"{name}:f", id="later")
+    assert world.telegram.cleared[-2:] == [7, 7]
+    assert world.telegram.answered[-1].startswith(EXPIRED)
+    assert len([text for text in world.telegram.texts if "Created Books" in text]) == 1
+
+
+async def test_old_buttons_of_a_new_sheet_go(world):
+    await file_request(world)
+    world.clock.now = NOW + timedelta(hours=24, minutes=1)
+    for name in ("create", "change"):
+        await world.tap(f"{name}:f")
+    assert all(a.startswith(EXPIRED) for a in world.telegram.answered)
+    assert world.telegram.cleared == [7, 7] and world.creator.created == []
+
+
+async def test_a_create_button_that_cannot_be_put_back_is_not_offered_again(world, monkeypatch):
+    await file_request(world)
+    world.creator.error = SignInNeeded()
+
+    async def fail(*_):
+        raise ConnectionError
+
+    monkeypatch.setattr(world.store, "save_file_request", fail)
+    assert await world.tap("create:f") == 200
+    [text] = world.telegram.texts
+    assert "Nothing was created" in text and "Ask me again" in text and "tap" not in text
+    assert world.telegram.cleared == [7]
 
 
 @pytest.mark.parametrize(

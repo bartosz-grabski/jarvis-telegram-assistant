@@ -419,6 +419,8 @@ async def test_file_request_claimed_once_and_expires(store):
     claimed = await store.claim_file_request("n1", "approved", NOW)
     assert claimed == PendingFile("n1", "Książki", ["tytuł", "autor"], LATER, "approved", NOW)
     assert await store.claim_file_request("n1", "approved", NOW) is None
+    assert await store.get_file_request("n1") == claimed
+    assert await store.get_file_request("missing") is None
     await store.save_file_request(PendingFile("n2", "x", [], NOW))
     assert await store.claim_file_request("n2", "approved", NOW) is None
 
@@ -595,7 +597,7 @@ async def test_notice_claim_saves_the_snoozed_copies(store):
         (Run("r1", "chat", "running", NOW), {"request", "actions"}),
         (edit("e1"), {"old_shown", "row"}),
         (pending("p1"), {"rows", "claimed_at"}),
-        (PendingFile("f1", "Books", [], LATER), {"claimed_at"}),
+        (PendingFile("f1", "Books", [], LATER), {"claimed_at", "failed_taps"}),
         (Prompt("c1", ["All"], LATER), {"question", "request"}),
         (Notice("n1", "s1", [], LATER), {"claimed_at"}),
     ],
@@ -680,6 +682,14 @@ async def test_schedule_saved_before_event_reminders_still_loads(store):
     assert await store.lease_due(NOW, 60)
     assert await store.move_schedule("s1", NOW, LATER)
     assert await store.schedules() == [schedule("s1", LATER)]
+
+
+async def test_a_failed_tap_cannot_claim_its_file_request_again(store):
+    request = PendingFile("f1", "Books", [], LATER, failed_taps=["t1"])
+    await store.save_file_request(request)
+    assert await store.claim_file_request("f1", "approved", NOW, "t1") is None
+    assert await store.get_file_request("f1") == request
+    assert await store.claim_file_request("f1", "approved", NOW, "t2")
 
 
 async def test_event_link_is_saved_with_the_move(store):

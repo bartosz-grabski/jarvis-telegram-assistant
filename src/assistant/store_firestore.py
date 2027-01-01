@@ -299,10 +299,14 @@ class FirestoreStore:
     async def save_file_request(self, request: PendingFile) -> None:
         await self._save("pending_files", request)
 
-    async def claim_file_request(self, id: str, to: Decision, now: datetime) -> PendingFile | None:
-        return await self._claim(
-            PendingFile, id, "status", "waiting", to, now, finished=to == "cancelled"
-        )
+    async def claim_file_request(
+        self, id: str, to: Decision, now: datetime, tap: str = ""
+    ) -> PendingFile | None:
+        finished = to == "cancelled"
+        return await self._claim(PendingFile, id, "status", "waiting", to, now, finished, tap=tap)
+
+    async def get_file_request(self, id: str) -> PendingFile | None:
+        return await self._get("pending_files", PendingFile, id)
 
     async def save_event_request(self, request: PendingEvent) -> None:
         await self._save("pending_events", request)
