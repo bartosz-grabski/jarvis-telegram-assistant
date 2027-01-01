@@ -604,9 +604,12 @@ class Schedules:
 
     # Buttons
 
-    async def done(self, notice_id: str, tapped_at: datetime) -> str:
-        """Record the date of the tap for the rows listed. Raises NotSaved if that failed."""
-        notice = await self._store.claim_notice(notice_id, tapped_at)
+    async def done(self, notice_id: str, tapped_at: datetime, tap: str = "") -> str:
+        """Record the date of the tap for the rows listed. Raises NotSaved if that failed.
+
+        `tap` is Telegram's ID of it. Once it failed, the same one does nothing.
+        """
+        notice = await self._store.claim_notice(notice_id, tapped_at, tap=tap)
         if notice is None:
             return HANDLED
         rows = [r for r in notice.rows if r.file_id]
@@ -619,7 +622,7 @@ class Schedules:
             reply = await self._record(run_id, rows, day)
         except Exception as error:
             logger.warning("Done %s failed: %s", notice.id, type(error).__name__)
-            return await self._recover(run_id, notice, rows, day, error)
+            return await self._recover(run_id, notice, rows, day, tap, error)
         await self._finish(notice)
         return reply
 
@@ -671,7 +674,13 @@ class Schedules:
         )
 
     async def _recover(
-        self, run_id: str, notice: Notice, rows: list[NoticeRow], day: str, error: Exception
+        self,
+        run_id: str,
+        notice: Notice,
+        rows: list[NoticeRow],
+        day: str,
+        tap: str,
+        error: Exception,
     ) -> str:
         """The write may have reached the sheet before the error, so check first."""
         unsure = "I couldn't confirm whether this was saved. Please check the sheet."
@@ -686,7 +695,10 @@ class Schedules:
         if saved := {e.cell for e in edits if e.status == "applied"}:
             await self._finish(notice)
             return f"Recorded {day} for: {_names([r for r in rows if r.done_cell in saved])}."
-        await self._store.save_notice(replace(notice, used=False, claimed_at=None))
+        failed = [*notice.failed_taps, tap]
+        await self._store.save_notice(
+            replace(notice, used=False, claimed_at=None, failed_taps=failed)
+        )
         if isinstance(error, NotSaved):
             raise error
         reason = str(error) if isinstance(error, SheetError | NotInFolder) else "That didn't work."
