@@ -33,6 +33,7 @@ TEXT_ONLY = (
 )
 FILE_ONLY = "(a photo or file without a message)"
 EXPIRED = "That button has expired or was already used."
+BUSY = "I'm still working on your first tap."
 
 # Google asks for both pages before the sign-in for creating files can be published.
 PAGE = """\
@@ -288,10 +289,7 @@ class Chat:
         tap = incoming.callback_id or ""
         request = await self._store.claim_event_request(id, "approved", self._clock(), tap)
         if request is None:
-            # After a failed tap that Telegram delivers again, the buttons must still work.
-            known = await self._store.get_event_request(id)
-            repeated = known is not None and tap in known.failed_taps
-            return Answer(popup=EXPIRED, keep_buttons=repeated)
+            return await self._not_claimed(id, tap)
         # If this never ends, /tick finds the unfinished claim and tells the user.
         try:
             answer = Answer(await self._calendars.carry_out(request))
@@ -302,6 +300,21 @@ class Chat:
             answer = Answer(unconfirmed(request))
         await self._finish(request)
         return answer
+
+    async def _not_claimed(self, id: str, tap: str) -> Answer:
+        """For a tap that does nothing. The buttons stay as long as they may work again."""
+        known = await self._store.get_event_request(id)
+        if known is None:
+            return Answer(popup=EXPIRED)
+        # After a failed tap that Telegram delivers again, the buttons must still work.
+        if tap in known.failed_taps:
+            return Answer(popup=EXPIRED, keep_buttons=True)
+        # If the first tap fails, its message says to tap again. Perhaps it just did.
+        working = known.status == "approved" and known.claimed_at is not None
+        put_back = known.status == "waiting" and known.expires_at > self._clock()
+        if working or put_back:
+            return Answer(popup=BUSY, keep_buttons=True)
+        return Answer(popup=EXPIRED)
 
     async def _not_carried_out(self, request: PendingEvent, tap: str, reason: str) -> Answer:
         """Nothing was sent, so the button can work again, until the same time as before."""
@@ -315,11 +328,11 @@ class Chat:
             return Answer(f"{reason} Ask me again if you still want it.")
         return Answer(f"{reason} You can tap {request.labels[0]} again.", keep_buttons=True)
 
-    async def _keep(self, id: str, _: Incoming) -> Answer:
+    async def _keep(self, id: str, incoming: Incoming) -> Answer:
         """Keep for a deletion, and Cancel for a change."""
         request = await self._store.claim_event_request(id, "cancelled", self._clock())
         if request is None:
-            return Answer(popup=EXPIRED)
+            return await self._not_claimed(id, incoming.callback_id or "")
         # Not "Cancelled", which could be read as the event being cancelled.
         done = "deleted" if request.action == "delete" else "changed"
         text = f"{request.title} stays as it is. Nothing was {done}."

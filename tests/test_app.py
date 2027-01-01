@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import count
 from types import SimpleNamespace
@@ -51,6 +52,7 @@ SETTINGS = Settings(
     owner=ADA,
 )
 EXPIRED = "That button has expired"
+BUSY = "I'm still working on your first tap."
 
 
 class Clock:
@@ -624,7 +626,7 @@ async def test_delete_tapped_twice_deletes_once(world):
     await asyncio.gather(world.tap("delete:e"), world.tap("delete:e"))
     assert world.google.writes == [("delete", "none")]
     assert world.telegram.texts == ["Deleted Review, 2027-01-04, all day."]
-    assert any(a.startswith(EXPIRED) for a in world.telegram.answered)
+    assert sorted(world.telegram.answered) == ["", BUSY]
     assert 'They tapped Delete. The app said: "Deleted Review' in await world.store.take_note()
     assert await world.store.unfinished_claims(world.clock(), 0) == []
 
@@ -751,6 +753,68 @@ async def test_an_unknown_result_is_reported_and_not_repeated(world, monkeypatch
     assert "couldn't confirm" in text and "may have been emailed" in text and "c1" not in text
     assert world.telegram.cleared == [7, 7]
     assert await world.store.unfinished_claims(world.clock(), 0) == []
+
+
+def tap_during_the_work(world, monkeypatch, data: str) -> None:
+    """The next tap on Delete or Confirm is followed by another one before it is done."""
+    carry_out = world.calendars.carry_out
+
+    async def tapped_again(request) -> str:
+        monkeypatch.setattr(world.calendars, "carry_out", carry_out)
+        await world.tap(data, id="during")
+        return await carry_out(request)
+
+    monkeypatch.setattr(world.calendars, "carry_out", tapped_again)
+
+
+@pytest.mark.parametrize(
+    ("action", "name", "other"),
+    [
+        ("delete", "delete", "delete"),
+        ("delete", "delete", "keep"),
+        ("change", "confirm", "confirm"),
+        ("change", "confirm", "keep"),
+    ],
+)
+async def test_a_tap_during_one_that_fails_keeps_the_buttons(
+    world, monkeypatch, action, name, other
+):
+    await event_request(world, action, guests=True)
+    tap_during_the_work(world, monkeypatch, f"{other}:e")
+    world.google.errors = [TimeoutError()]
+    await world.tap(f"{name}:e", id="first")
+    [text] = world.telegram.texts
+    assert f"tap {name.capitalize()} again" in text and world.telegram.answered == [BUSY, ""]
+    assert world.telegram.cleared == [] and world.google.writes == []
+    # The button that the message names is there, works once, and then goes.
+    await world.tap(f"{name}:e", id="later")
+    await world.tap(f"{name}:e", id="last")
+    assert len(world.google.writes) == 1 and world.telegram.cleared == [7, 7]
+    assert world.telegram.answered[-1].startswith(EXPIRED)
+
+
+@pytest.mark.parametrize("other", ["delete", "keep"])
+async def test_a_tap_during_one_that_succeeds_leaves_no_buttons(world, monkeypatch, other):
+    await event_request(world)
+    tap_during_the_work(world, monkeypatch, f"{other}:e")
+    await world.tap("delete:e", id="first")
+    assert world.google.writes == [("delete", "none")] and world.telegram.cleared == [7]
+    assert world.telegram.texts == ["Deleted Review, 2027-01-04, all day."]
+    assert world.telegram.answered == [BUSY, ""]
+
+
+async def test_a_tap_just_before_the_first_one_fails_keeps_the_buttons(world, monkeypatch):
+    """It was refused during the work, and looks why only when the button works again."""
+    await event_request(world)
+    request = await world.store.get_event_request("e")
+
+    async def refused(*_):
+        return None
+
+    monkeypatch.setattr(world.store, "claim_event_request", refused)
+    await world.store.save_event_request(replace(request, failed_taps=["first"]))
+    await world.tap("delete:e", id="second")
+    assert world.telegram.answered == [BUSY] and world.telegram.cleared == []
 
 
 async def test_an_event_button_is_unfinished_only_while_it_runs(world, monkeypatch):
