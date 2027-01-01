@@ -18,7 +18,7 @@ from googleapiclient.errors import HttpError
 from assistant.calendars import Calendars, TryAgain, unconfirmed
 from assistant.config import Settings
 from assistant.creator import Creator, HeadersNotSaved, SignInNeeded
-from assistant.models import PendingEvent, PendingFile, Prompt, Run
+from assistant.models import Notice, PendingEvent, PendingFile, Prompt, Run
 from assistant.queue import Queue, decode
 from assistant.runner import Runner, RunRequest
 from assistant.schedules import HANDLED, NotSaved, Schedules
@@ -304,7 +304,7 @@ class Chat:
         await self._finish(request)
         return answer
 
-    def _not_claimed(self, known: PendingEvent | PendingFile | None, tap: str) -> Answer:
+    def _not_claimed(self, known: PendingEvent | PendingFile | Notice | None, tap: str) -> Answer:
         """For a tap that does nothing. The buttons stay as long as they may work again."""
         if known is None:
             return Answer(popup=EXPIRED)
@@ -312,8 +312,9 @@ class Chat:
         if tap in known.failed_taps:
             return Answer(popup=EXPIRED, keep_buttons=True)
         # If the first tap fails, its message says to tap again. Perhaps it just did.
-        working = known.status == "approved" and known.claimed_at is not None
-        put_back = known.status == "waiting" and known.expires_at > self._clock()
+        waiting = not known.used if isinstance(known, Notice) else known.status == "waiting"
+        working = not waiting and known.claimed_at is not None
+        put_back = waiting and known.expires_at > self._clock()
         if working or put_back:
             return Answer(popup=BUSY, keep_buttons=True)
         return Answer(popup=EXPIRED)
@@ -359,18 +360,21 @@ class Chat:
             log.warning("Choice %s was not closed: %s", prompt.id, type(error).__name__)
         return Answer(popup=option if added else EXPIRED)
 
-    async def _done(self, id: str, _: Incoming) -> Answer:
-        return await self._scheduled(self._schedules.done(id, self._clock()))
+    async def _done(self, id: str, incoming: Incoming) -> Answer:
+        tap = incoming.callback_id or ""
+        return await self._scheduled(self._schedules.done(id, self._clock(), tap), id, tap)
 
-    async def _snooze(self, id: str, _: Incoming) -> Answer:
-        return await self._scheduled(self._schedules.snooze(id))
+    async def _snooze(self, id: str, incoming: Incoming) -> Answer:
+        return await self._scheduled(self._schedules.snooze(id), id, incoming.callback_id or "")
 
-    async def _scheduled(self, call: Awaitable[str]) -> Answer:
+    async def _scheduled(self, call: Awaitable[str], id: str, tap: str) -> Answer:
         try:
             text = await call
         except NotSaved as error:
             return Answer(str(error), keep_buttons=True)
-        return Answer(popup=EXPIRED) if text == HANDLED else Answer(text)
+        if text == HANDLED:
+            return self._not_claimed(await self._store.get_notice(id), tap)
+        return Answer(text)
 
     async def _stop(self, id: str, _: Incoming) -> Answer:
         run = await self._store.get_run(id)

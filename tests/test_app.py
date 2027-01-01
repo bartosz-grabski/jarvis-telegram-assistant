@@ -17,7 +17,15 @@ from assistant.config import Limits, Settings
 from assistant.creator import HeadersNotSaved, SignInNeeded
 from assistant.drive import DriveFile, Folder
 from assistant.events import version
-from assistant.models import CellChange, EventLink, PendingEvent, PendingFile, Prompt, Schedule
+from assistant.models import (
+    CellChange,
+    EventLink,
+    PendingEvent,
+    PendingFile,
+    Prompt,
+    Schedule,
+    SheetCheck,
+)
 from assistant.queue import Queue, decode
 from assistant.schedules import Schedules
 from assistant.sheets import Sheets
@@ -954,6 +962,98 @@ async def test_failed_snooze_keeps_the_buttons(world, monkeypatch):
     monkeypatch.setattr(world.store, "claim_notice", fail)
     assert await world.tap(world.telegram.button("Snooze")) == 200
     assert "try again" in world.telegram.texts[-1] and world.telegram.cleared == []
+
+
+async def sent_check(world) -> tuple[str, str]:
+    """A sheet check with four due rows, as the data of its buttons Done and Tomorrow."""
+    world.clock.now = NOW + timedelta(days=1)
+    check = SheetCheck(PLANTS, "Sheet1", 3, "A", "E", "D", "Needs water")
+    due = Schedule("water", "Plant check", "sheet_check", world.clock.now, check=check)
+    await world.store.save_schedule(due)
+    await world.schedules.tick()
+    buttons = world.telegram.button("Done"), world.telegram.button("Tomorrow")
+    world.telegram.sent.clear()
+    return buttons
+
+
+def tap_during_done(world, monkeypatch, data: str) -> None:
+    """The next Done on a sheet check is followed by another tap before it reads the sheet."""
+    cells = world.sheets.cells
+
+    async def tapped_again(*args):
+        monkeypatch.setattr(world.sheets, "cells", cells)
+        await world.tap(data, id="during")
+        return await cells(*args)
+
+    monkeypatch.setattr(world.sheets, "cells", tapped_again)
+
+
+@pytest.mark.parametrize("other", [0, 1], ids=["Done", "Tomorrow"])
+@pytest.mark.parametrize("when", ["error", "write_error"])
+async def test_a_tap_during_a_done_that_fails_keeps_the_buttons(world, monkeypatch, other, when):
+    buttons = await sent_check(world)
+    done, other = buttons[0], buttons[other]
+    tap_during_done(world, monkeypatch, other)
+    setattr(world.fake, when, http_error(503))
+    await world.tap(done, id="first")
+    [text] = world.telegram.texts
+    assert "Tap Done to try again" in text and world.telegram.answered == [BUSY, ""]
+    assert world.telegram.cleared == []
+    # Telegram can deliver the failed tap again. It must not count as the owner's next one.
+    setattr(world.fake, when, None)
+    world.fake.writes.clear()
+    await world.tap(done, id="first")
+    assert world.fake.writes == [] and world.telegram.cleared == []
+    # The button that the message names is there, works once, and then goes.
+    await world.tap(done, id="later")
+    assert len(world.fake.writes) == 4 and world.telegram.cleared == [7]
+    await world.tap(done, id="first")
+    assert len(world.fake.writes) == 4
+    for data in (done, other):
+        await world.tap(data, id="last")
+        assert world.telegram.answered[-1].startswith(EXPIRED)
+    assert len(world.fake.writes) == 4 and world.telegram.cleared == [7, 7, 7]
+
+
+@pytest.mark.parametrize("other", [0, 1], ids=["Done", "Tomorrow"])
+async def test_a_tap_during_a_done_that_succeeds_leaves_no_buttons(world, monkeypatch, other):
+    buttons = await sent_check(world)
+    tap_during_done(world, monkeypatch, buttons[other])
+    await world.tap(buttons[0], id="first")
+    assert len(world.fake.writes) == 4 and world.telegram.cleared == [7]
+    assert len(world.telegram.texts) == 1 and world.telegram.answered == [BUSY, ""]
+
+
+async def test_a_tap_just_before_done_fails_keeps_the_buttons(world, monkeypatch):
+    """It was refused during the work, and looks why only when the button works again."""
+    done, _ = await sent_check(world)
+
+    async def refused(*_, **__):
+        return None
+
+    monkeypatch.setattr(world.store, "claim_notice", refused)
+    await world.tap(done, id="second")
+    assert world.telegram.answered == [BUSY] and world.telegram.cleared == []
+
+
+async def test_tomorrow_works_after_a_done_that_failed(world):
+    done, tomorrow = await sent_check(world)
+    world.fake.error = http_error(503)
+    await world.tap(done, id="first")
+    world.fake.error = None
+    await world.tap(tomorrow, id="second")
+    assert "2026-12-27" in world.telegram.texts[-1] and world.telegram.cleared == [7]
+    await world.tap(done, id="first")
+    assert len(world.telegram.texts) == 2 and world.fake.writes == []
+
+
+async def test_old_buttons_of_a_sheet_check_go(world):
+    buttons = await sent_check(world)
+    world.clock.now += timedelta(hours=24, minutes=1)
+    for data in buttons:
+        await world.tap(data)
+    assert all(a.startswith(EXPIRED) for a in world.telegram.answered)
+    assert world.telegram.cleared == [7, 7] and world.fake.writes == []
 
 
 # Queue

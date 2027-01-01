@@ -1,5 +1,6 @@
 import asyncio
 import os
+import random
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from functools import partial
@@ -88,15 +89,17 @@ def schedule(id: str, next_at: datetime = NOW, **fields) -> Schedule:
 async def settled(call):
     """The result of a transaction that runs at the same time as another.
 
-    The emulator is slow to release locks, so it can run out of attempts. Nothing was saved then,
-    so it is made again.
+    The emulator can abort all of them at once, and the client tries again without a pause, so they
+    can collide until it runs out of attempts. Nothing was saved then, so it is made again. The
+    random pause, longer each time, lets one of them finish before the others start.
     """
-    for _ in range(3):
+    for longest in (2, 4, 6):
         try:
             return await call()
         except ValueError as error:
             if not isinstance(error.__cause__, Aborted):
                 raise
+        await asyncio.sleep(random.uniform(0, longest))
     return await call()
 
 
@@ -599,7 +602,7 @@ async def test_notice_claim_saves_the_snoozed_copies(store):
         (pending("p1"), {"rows", "claimed_at"}),
         (PendingFile("f1", "Books", [], LATER), {"claimed_at", "failed_taps"}),
         (Prompt("c1", ["All"], LATER), {"question", "request"}),
-        (Notice("n1", "s1", [], LATER), {"claimed_at"}),
+        (Notice("n1", "s1", [], LATER), {"claimed_at", "failed_taps"}),
     ],
 )
 def test_records_saved_before_a_field_existed_still_load(record, added):
@@ -690,6 +693,26 @@ async def test_a_failed_tap_cannot_claim_its_file_request_again(store):
     assert await store.claim_file_request("f1", "approved", NOW, "t1") is None
     assert await store.get_file_request("f1") == request
     assert await store.claim_file_request("f1", "approved", NOW, "t2")
+
+
+async def test_a_failed_tap_cannot_claim_its_notice_again(store):
+    notice = Notice("n1", "s1", [notice_row("a")], LATER, failed_taps=["t1"])
+    await store.save_notice(notice)
+    assert await store.claim_notice("n1", NOW, tap="t1") is None
+    assert await store.get_notice("n1") == notice
+    assert await store.claim_notice("n1", NOW, tap="t2")
+
+
+async def test_notice_saved_before_failed_taps_still_works(store):
+    doc = to_doc(Notice("n1", "s1", [notice_row("a")], LATER))
+    del doc["failed_taps"]
+    if isinstance(store, MemoryStore):
+        store._docs["notices"]["n1"] = doc
+    else:
+        await store._db.collection("notices").document("n1").set(doc)
+    assert [n.failed_taps for n in await store.open_notices(NOW)] == [[]]
+    claimed = await store.claim_notice("n1", NOW, tap="t1")
+    assert claimed.failed_taps == [] and await store.finish_claim(claimed)
 
 
 async def test_event_link_is_saved_with_the_move(store):

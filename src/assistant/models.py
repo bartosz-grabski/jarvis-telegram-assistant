@@ -250,3 +250,4 @@ class Notice:
     expires_at: datetime
     used: bool = False
     claimed_at: datetime | None = None
+    failed_taps: list[str] = field(default_factory=list)  # as for PendingEvent

@@ -348,9 +348,12 @@ class FirestoreStore:
         now: datetime,
         copies: Sequence[Schedule] = (),
         read: list[NoticeRow] | None = None,
+        tap: str = "",
     ) -> Notice | None:
         finished = bool(copies)
-        return await self._claim(Notice, id, "used", False, True, now, finished, copies, read=read)
+        return await self._claim(
+            Notice, id, "used", False, True, now, finished, copies, tap=tap, read=read
+        )
 
     async def finish_claim(self, claimed: Claimed) -> bool:
         ref = self._db.collection(CLAIMED_IN[type(claimed)]).document(claimed.id)
