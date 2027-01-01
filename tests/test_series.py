@@ -21,6 +21,7 @@ HOME, WORK = "home-id@example.com", "work-id@example.com"
 BOT = "assistant@PROJECT_ID.iam.gserviceaccount.com"
 NOW = datetime(2027, 1, 12, 9, 0, tzinfo=UTC)
 GUESTS = {"attendees": [{"email": "bob@example.com"}]}
+UNSEEN = "Guests that aren't shown won't be emailed."
 # At 14:00 in Warsaw, on Mondays.
 FIRST, SECOND = "s_20270104T130000Z", "s_20270111T130000Z"
 THIRD, FOURTH = "s_20270118T130000Z", "s_20270125T130000Z"
@@ -324,9 +325,36 @@ async def test_a_new_title_for_all_needs_a_tap_if_guests_may_be_further_on():
     text = await world.ask("change_event", SECOND, "all", title="Course")
     assert 'Title: "Class" -> "Course"' in text
     assert "too long to check all of it, so there may be guests that aren't shown" in text
-    assert "changed by hand" not in text and "lose" not in text and "email" not in text
+    assert "changed by hand" not in text and "lose" not in text
+    assert UNSEEN in text
     await world.tap()
     assert world.series()["s"]["summary"] == "Course"
+
+
+@pytest.mark.parametrize("guests", [False, True])
+@pytest.mark.parametrize(
+    ("name", "scope", "fields"),
+    [
+        ("change_event", "all", {"title": "Course"}),
+        ("change_event", "all", {"start": "2027-01-11T15:00"}),
+        ("change_event", "following", {"start": "2027-01-11T15:00"}),
+        ("delete_event", "all", {}),
+        ("delete_event", "following", {}),
+    ],
+)
+async def test_guests_that_were_not_seen_are_said_not_to_be_emailed(name, scope, fields, guests):
+    """Unless others were seen: then Google is asked to email all."""
+    world = World(calendar_events=2)
+    world.add("FREQ=WEEKLY", **(GUESTS if guests else {}))
+    world.edit("s_20270405T120000Z", attendees=[{"email": "eve@example.com"}])
+    if guests and (name, scope) == ("change_event", "following"):
+        await world.refused(name, SECOND, scope, **fields)
+        return
+    text = await world.ask(name, SECOND, scope, **fields)
+    assert "too long to check" in text and "eve@example.com" not in text
+    assert (UNSEEN in text) != guests
+    await world.tap()
+    assert {told for _, told in world.google.writes} == {"all" if guests else "none"}
 
 
 async def test_a_new_time_and_title_for_all_still_warns_of_what_can_be_lost():

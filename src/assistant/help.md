@@ -24,7 +24,7 @@ They expire after $approval_hours hours, and most work once. Nothing is saved be
 - **Tomorrow** on a sheet check: runs it again tomorrow at its usual time, unless it runs by then anyway. It reads the sheet afresh, and is silent if nothing is due.
 - **Approve** and **Cancel**: for a change that adds or replaces a formula, or types over a cell that another cell's formula fills. The cells are checked again first. Jarvis can't tell if such a cell looks empty: typing there saves without asking and can stop the formula. Undo brings it back.
 - **Create** and **Change**: for a new sheet. Change asks what should be different.
-- **Delete** and **Keep**: before deleting an event. **Confirm** and **Cancel**: before changing one with guests, or a series that is too long to check or could lose a video link or dates changed one by one, or bring back cancelled ones. Nothing is done if the event changed since. Google then emails any guests.
+- **Delete** and **Keep**: before deleting an event. **Confirm** and **Cancel**: before changing one with guests, or a series that is too long to check or could lose a video link or dates changed one by one, or bring back cancelled ones. Nothing is done if it changed since. Google then emails guests Jarvis saw.
 - **Stop**: for a slow request. What was saved stays saved.
 - Questions can have buttons to choose an answer, or type it.
 

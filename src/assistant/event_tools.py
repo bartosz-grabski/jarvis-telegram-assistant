@@ -405,8 +405,8 @@ async def _change_series(
         lines.append(NOT_COPIED if splits else NO_UNDO)
         await _ask(ctx, args, "change", scope, event, series, lines, body, risks)
         return ToolOutcome(
-            "Not saved yet. The user now has the old and new values, and what can be lost, who will "
-            "be emailed or what couldn't be checked, with Confirm and Cancel buttons."
+            "Not saved yet. The user now has the old and new values, and what can be lost, who "
+            "will be emailed or what couldn't be checked, with Confirm and Cancel buttons."
         )
     # Without the version, so that the same call after a failure can't make a second new series.
     key = _json([ctx.run_id, args.model_dump(exclude={"version"})])

@@ -2,6 +2,7 @@ import asyncio
 import os
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
+from functools import partial
 from uuid import uuid4
 
 import pytest
@@ -84,21 +85,24 @@ def schedule(id: str, next_at: datetime = NOW, **fields) -> Schedule:
     return Schedule(id=id, title=f"title {id}", next_at=next_at, lease_until=None, **values)
 
 
+async def settled(call):
+    """The result of a transaction that runs at the same time as another.
+
+    The emulator is slow to release locks, so it can run out of attempts. Nothing was saved then,
+    so it is made again.
+    """
+    for _ in range(3):
+        try:
+            return await call()
+        except ValueError as error:
+            if not isinstance(error.__cause__, Aborted):
+                raise
+    return await call()
+
+
 async def claim_at_once(claim) -> list:
     """Run the same claim three times together and return the ones that succeeded."""
-
-    async def settled():
-        # The emulator is slow to release locks, so a claim can run out of attempts. Nothing was
-        # saved then, so it is made again.
-        for _ in range(3):
-            try:
-                return await claim()
-            except ValueError as error:
-                if not isinstance(error.__cause__, Aborted):
-                    raise
-        return await claim()
-
-    return [r for r in await asyncio.gather(settled(), settled(), settled()) if r]
+    return [r for r in await asyncio.gather(*(settled(claim) for _ in range(3))) if r]
 
 
 # Runs
@@ -730,7 +734,10 @@ async def test_simultaneous_saves_of_a_link_have_one_winner(store):
     await store.save_schedule(schedule("s1", kind="event_reminder", event=event_link()))
     links = [event_link(title=title) for title in ("one", "two")]
     saved = await asyncio.gather(
-        *(store.move_schedule("s1", NOW, NOW, event=link, read=event_link()) for link in links)
+        *(
+            settled(partial(store.move_schedule, "s1", NOW, NOW, event=link, read=event_link()))
+            for link in links
+        )
     )
     assert sorted(saved) == [False, True]
     [kept] = await store.schedules()
@@ -810,7 +817,8 @@ async def test_update_of_the_time_wins_over_a_send_in_progress(store):
 async def test_simultaneous_move_and_cancel_leave_nothing(store):
     await store.save_schedule(schedule("s1", NOW))
     await asyncio.gather(
-        store.move_schedule("s1", NOW, NOW + timedelta(days=1)), store.delete_schedule("s1")
+        settled(lambda: store.move_schedule("s1", NOW, NOW + timedelta(days=1))),
+        settled(lambda: store.delete_schedule("s1")),
     )
     assert await store.schedules() == []
 

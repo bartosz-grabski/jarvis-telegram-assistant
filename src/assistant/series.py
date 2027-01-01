@@ -298,6 +298,8 @@ def warnings(risks: Risks, event: Event, zone: ZoneInfo, only_texts: bool = Fals
             f"The series is too long to check all of it, so there may be {hidden} that aren't "
             "shown."
         )
+        if not risks.tell:  # Otherwise Google is asked to email all guests.
+            lines.append("Guests that aren't shown won't be emailed.")
     if risks.extras:
         lines.append("The new part won't have the video link or files.")
     return lines
