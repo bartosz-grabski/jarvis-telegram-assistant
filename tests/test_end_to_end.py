@@ -13,7 +13,7 @@ import google.auth
 import httpx
 from anthropic import APITimeoutError
 from google.auth.credentials import AnonymousCredentials
-from scripts.check_phrases import try_all, try_phrase
+from scripts.check_phrases import show_to_read, try_all, try_phrase
 
 from assistant.app import create_app
 from assistant.calendars import Calendars
@@ -337,15 +337,25 @@ async def test_phrase_check_accepts_the_right_edit():
     assert result.problems == [] and len(result.seconds) == 1
 
 
-async def test_phrase_check_finds_what_is_wrong():
+async def test_phrase_check_finds_what_is_wrong(capsys):
     phrases = json.loads(Path(__file__).with_name("phrases.json").read_text())
     assert len(phrases) == 45
-    # Claude that only ever talks: no phrase may pass.
+    # Claude that only ever talks: no phrase may pass, unless a person has to read the answer.
     results = []
     client = FakeClient(*(reply(text("Saved.")) for _ in range(60)))
     assert not await try_all(client, ADA, phrases, results.append)
     assert len(results) == 45
-    assert [r.messages for r in results if not r.problems] == []
+    assert [r.messages for r in results if not r.problems and not r.to_read] == []
+    to_read = [r for r in results if r.to_read]
+    assert sorted(" / ".join(r.messages) for r in to_read) == [
+        "add lunch with Ola to my calendar for tomorrow",
+        "remind me about the dentist",
+        "remind me of today's stand-up the day before at 18:00",
+        "watered the calathea / move the dentist to 16:00 / undo that",
+    ]
+    for result in to_read:
+        show_to_read([result])
+        assert "bot: Saved." in capsys.readouterr().out
 
     client = FakeClient(reply(water("1", "D8", "2026-12-19")), reply(text("Saved.")))
     result = await try_phrase(client, ADA, {"messages": ["watered the calathea"], "cells": {}})
