@@ -42,6 +42,11 @@ GUESTS_SPLIT = (
 NO_UNDO = "This includes past events, and there is no undo."
 BY_PLAN = "This goes by the dates that events were planned for, not those they were moved to."
 NOT_COPIED = "Notifications set in Google Calendar aren't copied to the new part."
+# For Claude and for the user, after a split that changed the later events. `Followers` sees to it.
+REMINDERS_FOLLOW = (
+    "Any event reminders set here for the changed events follow the new series by themselves and "
+    "need no change."
+)
 
 
 @dataclass(frozen=True)

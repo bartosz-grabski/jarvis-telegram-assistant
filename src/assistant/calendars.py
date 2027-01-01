@@ -42,6 +42,7 @@ from assistant.models import EventLink, PendingEvent
 from assistant.series import (
     BY_PLAN,
     GUESTS_SPLIT,
+    REMINDERS_FOLLOW,
     Risks,
     Scope,
     changed_alone,
@@ -559,7 +560,8 @@ class Calendars:
             shown = now or event
             return f"{done} {shown.title}, {show_when(shown, self._zone)}.{told}"
         stay = " The events before stay as they were." if request.scope == "following" else ""
-        return f"{done} {_part(request)}.{_by_plan(request) or stay}{told}"
+        follow = f" {REMINDERS_FOLLOW}" if _is_split(request) else ""
+        return f"{done} {_part(request)}.{_by_plan(request) or stay}{follow}{told}"
 
     async def _check(self, request: PendingEvent, nothing: str) -> tuple[Event, Event] | str:
         """The event and its series, or itself, just read. A text if it can't be done any more."""

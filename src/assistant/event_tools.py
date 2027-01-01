@@ -45,6 +45,7 @@ from assistant.series import (
     GUESTS_SPLIT,
     NO_UNDO,
     NOT_COPIED,
+    REMINDERS_FOLLOW,
     Risks,
     Scope,
     can_end,
@@ -411,7 +412,7 @@ async def _change_series(
     # Without the version, so that the same call after a failure can't make a second new series.
     key = _json([ctx.run_id, args.model_dump(exclude={"version"})])
     day = split_at(event, zone)[:10] if splits else ""
-    note = f"Tell them: {NOT_COPIED}" if splits else CHANGED_ALL
+    note = f"{REMINDERS_FOLLOW} Tell them: {NOT_COPIED}" if splits else CHANGED_ALL
 
     def write() -> Awaitable[tuple[SavedPart, Event | None]]:
         return calendars.save_scope(event, series, scope, body, False, key)

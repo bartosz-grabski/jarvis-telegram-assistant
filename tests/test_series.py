@@ -21,6 +21,11 @@ HOME, WORK = "home-id@example.com", "work-id@example.com"
 BOT = "assistant@PROJECT_ID.iam.gserviceaccount.com"
 NOW = datetime(2027, 1, 12, 9, 0, tzinfo=UTC)
 GUESTS = {"attendees": [{"email": "bob@example.com"}]}
+FOLLOW = (
+    "Any event reminders set here for the changed events follow the new series by themselves and "
+    "need no change."
+)
+NOT_COPIED = "Notifications set in Google Calendar aren't copied to the new part."
 UNSEEN = "Guests that aren't shown won't be emailed."
 # At 14:00 in Warsaw, on Mondays.
 FIRST, SECOND = "s_20270104T130000Z", "s_20270111T130000Z"
@@ -499,6 +504,18 @@ async def test_a_count_that_does_not_fit_the_list_is_not_trusted(world):
     assert "count" in await world.refused("change_event", THIRD, "following", title="Course")
 
 
+async def test_claude_is_told_that_reminders_follow_a_split(world):
+    """Or it cancels them and makes new ones."""
+    world.add()
+    said = (await world.call("change_event", THIRD, "following", title="Course")).content
+    _, note = said.splitlines()
+    assert note == f"{FOLLOW} Tell them: {NOT_COPIED}"
+    # There is no new series to follow after any other change.
+    for id, scope in ((SECOND, "all"), (FIRST, "following"), (SECOND, "this")):
+        outcome = await world.call("change_event", id, scope, title=f"Course {scope}", run=scope)
+        assert outcome.content.startswith("Saved.") and "reminders" not in outcome.content
+
+
 async def test_from_the_first_on_is_all(world):
     world.add()
     await world.change(FIRST, "following", title="Course")
@@ -541,7 +558,9 @@ async def test_a_video_link_is_not_copied_and_needs_a_tap(world):
         "Notifications set in Google Calendar aren't copied to the new part.",
     ]
     said = await world.tap()
-    assert said == "Changed Class from 2027-01-18 on. The events before stay as they were."
+    assert said == (
+        f"Changed Class from 2027-01-18 on. The events before stay as they were. {FOLLOW}"
+    )
     assert "hangoutLink" not in world.new()
 
 
@@ -942,7 +961,7 @@ async def test_an_event_moved_past_a_split_stays_and_needs_a_tap_to_change(world
     assert "These are now dated after 2027-01-18 14:00, but stay as they are:" in text
     assert "- 2027-01-27 14:00-15:00, moved from 2027-01-11 14:00" in text
     assert "one by one" not in text  # That one loses nothing.
-    assert await world.tap() == f"Changed Class from 2027-01-18 on. {BY_PLAN}"
+    assert await world.tap() == f"Changed Class from 2027-01-18 on. {BY_PLAN} {FOLLOW}"
 
 
 async def test_a_change_puts_an_event_moved_before_the_split_back(world):
@@ -950,7 +969,7 @@ async def test_a_change_puts_an_event_moved_before_the_split_back(world):
     world.move(FOURTH, "2027-01-05T14:00", "2027-01-05T15:00")
     text = await world.ask("change_event", THIRD, "following", title="Course")
     assert text.count("- 2027-01-05 14:00-15:00, moved from 2027-01-25 14:00") == 1
-    assert await world.tap() == f"Changed Class from 2027-01-18 on. {BY_PLAN}"
+    assert await world.tap() == f"Changed Class from 2027-01-18 on. {BY_PLAN} {FOLLOW}"
     assert world.starts(world.new()["id"]) == ["01-18 14:00", "01-25 14:00"]
 
 
