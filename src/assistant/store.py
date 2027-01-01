@@ -14,8 +14,11 @@ from pydantic import TypeAdapter
 from assistant.models import (
     Conversation,
     EditRecord,
+    EventLink,
     Notice,
+    NoticeRow,
     PendingEdit,
+    PendingEvent,
     PendingFile,
     Prompt,
     Reply,
@@ -32,11 +35,12 @@ MAX_REQUEST = 100  # characters
 
 type Doc = dict[str, Any]
 type Decision = Literal["approved", "cancelled"]
-type Claimed = PendingEdit | PendingFile | Notice
+type Claimed = PendingEdit | PendingFile | PendingEvent | Notice
 
 CLAIMED_IN: dict[type, str] = {
     PendingEdit: "pending_edits",
     PendingFile: "pending_files",
+    PendingEvent: "pending_events",
     Notice: "notices",
 }
 
@@ -50,7 +54,10 @@ class Store(Protocol):
     async def set_step(self, run_id: str, step: str) -> None: ...
 
     async def record_action(self, run_id: str, text: str) -> None:
-        """Add to the run's `actions`. Does nothing if the run doesn't exist."""
+        """Add to the run's `actions` and clear `unsure`. Does nothing if the run doesn't exist."""
+
+    async def set_unsure(self, run_id: str, text: str) -> None:
+        """Set the run's `unsure`. Does nothing if the run doesn't exist."""
 
     async def request_stop(self, run_id: str) -> None:
         """Does nothing if the run doesn't exist."""
@@ -112,8 +119,23 @@ class Store(Protocol):
 
     async def save_file_request(self, request: PendingFile) -> None: ...
 
-    async def claim_file_request(self, id: str, to: Decision, now: datetime) -> PendingFile | None:
-        """None unless waiting and unexpired."""
+    async def claim_file_request(
+        self, id: str, to: Decision, now: datetime, tap: str = ""
+    ) -> PendingFile | None:
+        """None unless waiting and unexpired. Also None if `tap` is one of its failed ones."""
+
+    async def get_file_request(self, id: str) -> PendingFile | None:
+        """Used and expired ones too."""
+
+    async def save_event_request(self, request: PendingEvent) -> None: ...
+
+    async def claim_event_request(
+        self, id: str, to: Decision, now: datetime, tap: str = ""
+    ) -> PendingEvent | None:
+        """None unless waiting and unexpired. Also None if `tap` is one of its failed ones."""
+
+    async def get_event_request(self, id: str) -> PendingEvent | None:
+        """Used and expired ones too."""
 
     async def save_prompt(self, prompt: Prompt) -> None: ...
 
@@ -125,10 +147,23 @@ class Store(Protocol):
     async def get_notice(self, id: str) -> Notice | None:
         """Used and expired ones too."""
 
+    async def open_notices(self, now: datetime) -> list[Notice]:
+        """Those that are neither used nor expired, in no order."""
+
+    async def replace_rows(self, read: Notice, rows: list[NoticeRow]) -> bool:
+        """False, with nothing changed, if it was used or no longer has the rows that were read."""
+
     async def claim_notice(
-        self, id: str, now: datetime, copy: Schedule | None = None
+        self,
+        id: str,
+        now: datetime,
+        copies: Sequence[Schedule] = (),
+        read: list[NoticeRow] | None = None,
     ) -> Notice | None:
-        """None if used or expired. A snoozed copy is saved with the claim, which finishes it."""
+        """None if used or expired. Snoozed copies are saved with the claim, which finishes it.
+
+        With `read`, also None if it no longer has those rows.
+        """
 
     async def finish_claim(self, claimed: Claimed) -> bool:
         """Say that a claimed button's work is over. False if that claim was already finished."""
@@ -150,11 +185,22 @@ class Store(Protocol):
     async def delete_schedule(self, id: str) -> bool: ...
 
     async def move_schedule(
-        self, id: str, expected_next_at: datetime, next_at: datetime | None
+        self,
+        id: str,
+        expected_next_at: datetime,
+        next_at: datetime | None,
+        event: EventLink | None = None,
+        read: EventLink | None = None,
+        free_at: datetime | None = None,
     ) -> bool:
         """Set the next run and end the lease, or delete the schedule if `next_at` is None.
 
-        False, with nothing changed, if it is gone or no longer has the expected time.
+        An `event` replaces the saved link in the same write. Without it, that stays as it is.
+        `read` is the link that the caller read before. It is needed with `event`, and to delete
+        a schedule that has a link, so that nobody undoes what someone else saved since.
+        `free_at` is the present time, for a caller that must leave it alone while a tick holds it.
+        False, with nothing changed, if it is gone or held, or no longer has the expected time or
+        that link.
         """
 
     async def update_schedule(self, id: str, **changes: Any) -> Schedule | None:
@@ -221,12 +267,37 @@ def is_current(doc: Doc | None, prompt_version: str, now: datetime, idle_hours: 
 
 
 def claim_update(
-    doc: Doc | None, field: str, free: Any, taken: Any, now: datetime, finished: bool
+    doc: Doc | None,
+    field: str,
+    free: Any,
+    taken: Any,
+    now: datetime,
+    finished: bool,
+    tap: str = "",
+    read: list[NoticeRow] | None = None,
 ) -> Doc | None:
-    """The change that claims a one-time record, or None if it is used or expired."""
+    """The change that claims a one-time record, or None if it is used or expired.
+
+    Also None if `tap` already failed for this record, or if it doesn't have the rows `read`.
+    """
     if doc is None or doc[field] != free or doc["expires_at"] <= now:
         return None
+    if tap and tap in doc.get("failed_taps", []):
+        return None
+    if read is not None and doc["rows"] != _rows(read):
+        return None
     return {field: taken, "claimed_at": None if finished else now.astimezone(UTC)}
+
+
+def rows_update(doc: Doc | None, read: Notice, rows: list[NoticeRow]) -> Doc | None:
+    """The change that replaces a notice's rows, or None if it was used or has others by now."""
+    if doc is None or doc["used"] or doc["rows"] != _rows(read.rows):
+        return None
+    return {"rows": _rows(rows)}
+
+
+def _rows(rows: list[NoticeRow]) -> list[Doc]:
+    return [to_doc(row) for row in rows]
 
 
 def finish_update(doc: Doc | None, claimed: Claimed) -> Doc | None:
@@ -242,11 +313,29 @@ def is_unfinished(doc: Doc, before: datetime) -> bool:
     return bool(taken and doc.get("claimed_at") and doc["claimed_at"] <= before)
 
 
-def move_update(doc: Doc | None, expected: datetime, next_at: datetime | None) -> Doc | None:
-    """The change that moves a schedule, or None if it is gone or was moved."""
+def move_update(
+    doc: Doc | None,
+    expected: datetime,
+    next_at: datetime | None,
+    event: EventLink | None,
+    read: EventLink | None,
+    free_at: datetime | None = None,
+) -> Doc | None:
+    """The change that moves a schedule, or None if it is gone, was moved or has another link.
+
+    With `free_at`, also None if someone holds it at that time.
+    """
     if doc is None or doc["next_at"] != expected:
         return None
-    return {"next_at": next_at and next_at.astimezone(UTC), "lease_until": None}
+    if free_at and _is_held(doc, free_at):
+        return None
+    if not read and (event or (next_at is None and doc.get("event"))):
+        raise ValueError("A link can only be replaced or deleted by whoever read it")
+    # As records, because an older document can lack fields.
+    if read and from_doc(Schedule, doc).event != read:
+        return None
+    link = {"event": to_doc(event)} if event else {}
+    return {"next_at": next_at and next_at.astimezone(UTC), "lease_until": None} | link
 
 
 def schedule_update(doc: Doc, changes: Doc) -> Doc:
@@ -260,9 +349,13 @@ def lease_update(doc: Doc | None, now: datetime, seconds: int) -> Doc | None:
     """The change that leases a schedule, or None if it isn't due or is already held."""
     if doc is None or doc["next_at"] > now:
         return None
-    if doc["lease_until"] and doc["lease_until"] > now:
+    if _is_held(doc, now):
         return None
     return {"lease_until": (now + timedelta(seconds=seconds)).astimezone(UTC)}
+
+
+def _is_held(doc: Doc, now: datetime) -> bool:
+    return bool(doc["lease_until"]) and doc["lease_until"] > now
 
 
 def lease_reply_update(doc: Doc | None, now: datetime, seconds: int) -> Doc | None:
@@ -329,9 +422,11 @@ class MemoryStore:
         taken: Any,
         now: datetime,
         finished: bool = False,
+        tap: str = "",
+        read: list[NoticeRow] | None = None,
     ) -> T | None:
         doc = self._docs[CLAIMED_IN[cls]].get(id)
-        update = claim_update(doc, field, free, taken, now, finished)
+        update = claim_update(doc, field, free, taken, now, finished, tap, read)
         if update is None:
             return None
         doc.update(update)
@@ -357,6 +452,11 @@ class MemoryStore:
     async def record_action(self, run_id: str, text: str) -> None:
         if run_id in self._docs["runs"]:
             self._docs["runs"][run_id]["actions"].append(text)
+            self._docs["runs"][run_id]["unsure"] = ""
+
+    async def set_unsure(self, run_id: str, text: str) -> None:
+        if run_id in self._docs["runs"]:
+            self._docs["runs"][run_id]["unsure"] = text
 
     async def request_stop(self, run_id: str) -> None:
         if run_id in self._docs["runs"]:
@@ -456,10 +556,26 @@ class MemoryStore:
     async def save_file_request(self, request: PendingFile) -> None:
         self._save("pending_files", request)
 
-    async def claim_file_request(self, id: str, to: Decision, now: datetime) -> PendingFile | None:
-        return self._claim(
-            PendingFile, id, "status", "waiting", to, now, finished=to == "cancelled"
-        )
+    async def claim_file_request(
+        self, id: str, to: Decision, now: datetime, tap: str = ""
+    ) -> PendingFile | None:
+        finished = to == "cancelled"
+        return self._claim(PendingFile, id, "status", "waiting", to, now, finished, tap)
+
+    async def get_file_request(self, id: str) -> PendingFile | None:
+        return self._get("pending_files", PendingFile, id)
+
+    async def save_event_request(self, request: PendingEvent) -> None:
+        self._save("pending_events", request)
+
+    async def claim_event_request(
+        self, id: str, to: Decision, now: datetime, tap: str = ""
+    ) -> PendingEvent | None:
+        finished = to == "cancelled"
+        return self._claim(PendingEvent, id, "status", "waiting", to, now, finished, tap)
+
+    async def get_event_request(self, id: str) -> PendingEvent | None:
+        return self._get("pending_events", PendingEvent, id)
 
     async def save_prompt(self, prompt: Prompt) -> None:
         self._save("prompts", prompt)
@@ -473,12 +589,30 @@ class MemoryStore:
     async def get_notice(self, id: str) -> Notice | None:
         return self._get("notices", Notice, id)
 
+    async def open_notices(self, now: datetime) -> list[Notice]:
+        docs = self._docs["notices"].values()
+        return [from_doc(Notice, d) for d in docs if d["expires_at"] > now and not d["used"]]
+
+    async def replace_rows(self, read: Notice, rows: list[NoticeRow]) -> bool:
+        doc = self._docs["notices"].get(read.id)
+        update = rows_update(doc, read, rows)
+        if update is None:
+            return False
+        doc.update(update)
+        return True
+
     async def claim_notice(
-        self, id: str, now: datetime, copy: Schedule | None = None
+        self,
+        id: str,
+        now: datetime,
+        copies: Sequence[Schedule] = (),
+        read: list[NoticeRow] | None = None,
     ) -> Notice | None:
-        notice = self._claim(Notice, id, "used", False, True, now, finished=copy is not None)
-        if notice and copy:
-            self._save("schedules", copy)
+        finished = bool(copies)
+        notice = self._claim(Notice, id, "used", False, True, now, finished, read=read)
+        if notice:
+            for copy in copies:
+                self._save("schedules", copy)
         return notice
 
     async def finish_claim(self, claimed: Claimed) -> bool:
@@ -517,10 +651,16 @@ class MemoryStore:
         return self._docs["schedules"].pop(id, None) is not None
 
     async def move_schedule(
-        self, id: str, expected_next_at: datetime, next_at: datetime | None
+        self,
+        id: str,
+        expected_next_at: datetime,
+        next_at: datetime | None,
+        event: EventLink | None = None,
+        read: EventLink | None = None,
+        free_at: datetime | None = None,
     ) -> bool:
         doc = self._docs["schedules"].get(id)
-        update = move_update(doc, expected_next_at, next_at)
+        update = move_update(doc, expected_next_at, next_at, event, read, free_at)
         if update is None:
             return False
         if next_at is None:

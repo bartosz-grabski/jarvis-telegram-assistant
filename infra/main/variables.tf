@@ -72,6 +72,17 @@ variable "folder_id" {
   type        = string
 }
 
+variable "calendar_ids" {
+  description = "IDs of the calendars shared with the bot. All are read, and new events go in the first. Empty leaves the calendar off."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for id in var.calendar_ids : trimspace(id) != ""])
+    error_message = "calendar_ids must not have a blank entry."
+  }
+}
+
 variable "image" {
   description = "Container image with its digest. While empty, Cloud Run, the /tick job and the /tick alert are not created."
   type        = string
@@ -99,7 +110,7 @@ variable "limits" {
     condition = length(setsubtract(keys(var.limits), [
       "notice", "warn", "wrap_up", "stop", "google_call",
       "max_rounds", "daily_runs", "approval_hours", "idle_hours",
-      "file_mb", "pdf_pages",
+      "file_mb", "pdf_pages", "calendar_days", "calendar_events",
     ])) == 0
     error_message = "limits has a name that is not in Limits in src/assistant/config.py."
   }

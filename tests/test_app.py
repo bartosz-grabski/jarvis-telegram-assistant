@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import count
 from types import SimpleNamespace
@@ -11,16 +12,27 @@ from google.api_core.exceptions import AlreadyExists, ServiceUnavailable
 from google.auth.exceptions import TransportError
 
 from assistant.app import create_app
+from assistant.calendars import Calendars
 from assistant.config import Limits, Settings
 from assistant.creator import HeadersNotSaved, SignInNeeded
 from assistant.drive import DriveFile, Folder
-from assistant.models import CellChange, PendingFile, Prompt, Schedule
+from assistant.events import version
+from assistant.models import CellChange, EventLink, PendingEvent, PendingFile, Prompt, Schedule
 from assistant.queue import Queue, decode
 from assistant.schedules import Schedules
 from assistant.sheets import Sheets
 from assistant.store import MemoryStore
 from assistant.telegram import Attachment, TelegramError
-from tests.fakes import ADA, PLANTS, WARSAW, FakeDrive, FakeTelegram, http_error, plant_sheets
+from tests.fakes import (
+    ADA,
+    PLANTS,
+    WARSAW,
+    FakeCalendar,
+    FakeDrive,
+    FakeTelegram,
+    http_error,
+    plant_sheets,
+)
 
 OWNER, STRANGER = 42, 666
 URL = "https://bot.example"
@@ -40,6 +52,7 @@ SETTINGS = Settings(
     owner=ADA,
 )
 EXPIRED = "That button has expired"
+BUSY = "I'm still working on your first tap."
 
 
 class Clock:
@@ -117,7 +130,18 @@ class World:
         drive.add(PLANTS, "Plants", "root")
         folder = Folder(drive, "root", 15)
         self.sheets = Sheets(self.fake, folder, self.store, Limits(), self.clock)
-        self.schedules = Schedules(self.store, self.sheets, self.telegram, self.clock, zone=WARSAW)
+        self.google = FakeCalendar()
+
+        async def no_wait(seconds: float) -> None:
+            pass
+
+        self.calendars = Calendars(
+            self.google, ["c1"], "bot@example.com", 15, WARSAW, sleep=no_wait
+        )
+        self.schedules = Schedules(
+            self.store, self.sheets, self.telegram, self.clock, zone=WARSAW,
+            calendars=self.calendars,
+        )  # fmt: skip
         self.updates = count(1)
         app = create_app(
             settings,
@@ -129,6 +153,7 @@ class World:
             verify,
             schedules=self.schedules,
             creator=self.creator,
+            calendars=self.calendars,
             clock=self.clock,
         )
         transport = httpx.ASGITransport(app, raise_app_exceptions=False)
@@ -148,10 +173,10 @@ class World:
         } | changes
         return {"update_id": next(self.updates), "message": message}
 
-    async def tap(self, data: str, user: int = OWNER) -> int:
+    async def tap(self, data: str, user: int = OWNER, id: str = "tap") -> int:
         chat = {"id": user, "type": "private"}
         query = {
-            "id": "tap",
+            "id": id,
             "from": {"id": user},
             "data": data,
             "message": {"message_id": 7, "date": 0, "chat": chat},
@@ -248,6 +273,17 @@ async def test_public_pages(world):
         'href="https://myaccount.google.com/permissions"',
     ):
         assert words in privacy
+    assert "Google Calendar" in home
+    for words in (
+        "events in the calendars that its user shares",
+        "title, place and times",
+        "descriptions and guests of events",
+        "whole new series",
+        "Google emails the guests",
+        "aren't deleted automatically",
+        "stop sharing",
+    ):
+        assert words in " ".join(privacy.split())
 
 
 # Messages
@@ -498,6 +534,8 @@ async def test_create_tapped_twice_makes_one_file(world):
     assert world.creator.created == [("Books", ["title", "author"])]
     [text] = world.telegram.texts
     assert "Created Books" in text and "new-id" in text
+    # The first was finished before the second one looked.
+    assert world.telegram.answered[-1].startswith(EXPIRED) and world.telegram.cleared == [7, 7]
 
 
 @pytest.mark.parametrize("error", [SignInNeeded(), http_error(403)])
@@ -509,8 +547,64 @@ async def test_create_can_be_tapped_again_if_nothing_was_made(world, error):
     assert world.telegram.cleared == []
 
     world.creator.error = None
+    # Telegram can deliver the failed tap again, after the owner read that nothing was created.
     await world.tap("create:f")
+    assert len(world.creator.created) == 1 and world.telegram.cleared == []
+    await world.tap("create:f", id="second")
     assert "Created Books" in world.telegram.texts[-1]
+    assert len(world.creator.created) == 2 and world.telegram.cleared == [7]
+
+
+@pytest.mark.parametrize("other", ["create", "change"])
+@pytest.mark.parametrize("error", [None, SignInNeeded()])
+async def test_a_tap_during_a_create_keeps_the_buttons_if_it_fails(
+    world, monkeypatch, other, error
+):
+    await file_request(world)
+    create = world.creator.create_sheet
+
+    async def tapped_again(name, headers) -> DriveFile:
+        monkeypatch.setattr(world.creator, "create_sheet", create)
+        await world.tap(f"{other}:f", id="during")
+        return await create(name, headers)
+
+    monkeypatch.setattr(world.creator, "create_sheet", tapped_again)
+    world.creator.error = error
+    await world.tap("create:f", id="first")
+    assert world.telegram.answered == [BUSY, ""] and len(world.creator.created) == 1
+    [text] = world.telegram.texts
+    assert ("tap Create again" in text) == bool(error)
+    assert world.telegram.cleared == ([] if error else [7])
+    # Once it is created, both buttons are finished.
+    world.creator.error = None
+    for name in ("create", "create", "change"):
+        await world.tap(f"{name}:f", id="later")
+    assert world.telegram.cleared[-2:] == [7, 7]
+    assert world.telegram.answered[-1].startswith(EXPIRED)
+    assert len([text for text in world.telegram.texts if "Created Books" in text]) == 1
+
+
+async def test_old_buttons_of_a_new_sheet_go(world):
+    await file_request(world)
+    world.clock.now = NOW + timedelta(hours=24, minutes=1)
+    for name in ("create", "change"):
+        await world.tap(f"{name}:f")
+    assert all(a.startswith(EXPIRED) for a in world.telegram.answered)
+    assert world.telegram.cleared == [7, 7] and world.creator.created == []
+
+
+async def test_a_create_button_that_cannot_be_put_back_is_not_offered_again(world, monkeypatch):
+    await file_request(world)
+    world.creator.error = SignInNeeded()
+
+    async def fail(*_):
+        raise ConnectionError
+
+    monkeypatch.setattr(world.store, "save_file_request", fail)
+    assert await world.tap("create:f") == 200
+    [text] = world.telegram.texts
+    assert "Nothing was created" in text and "Ask me again" in text and "tap" not in text
+    assert world.telegram.cleared == [7]
 
 
 @pytest.mark.parametrize(
@@ -567,6 +661,266 @@ async def test_change_asks_what_to_change(world):
     question = "What should I change in the new sheet Books (title, author)?"
     assert world.telegram.texts == [question]
     assert question in await world.store.take_note()
+
+
+# Buttons about an event
+
+
+async def event_request(world, action: str = "delete", guests: bool = False) -> None:
+    """A request `e` about the event Review, which is already in the calendar."""
+    attendees = [{"email": "bob@example.com"}] if guests else []
+    world.google.add("c1", "e", "2027-01-04", "2027-01-05", summary="Review", attendees=attendees)
+    event, series = await world.calendars.find_with_series("c1", "e")
+    body = {"summary": "Retro"} if action == "change" else {}
+    expires_at = NOW + timedelta(hours=24)
+    request = PendingEvent(
+        "e", action, "this", "c1", "e", version(event, series), "Review", body, guests, expires_at
+    )
+    await world.store.save_event_request(request)
+
+
+async def test_delete_tapped_twice_deletes_once(world):
+    await event_request(world)
+    await asyncio.gather(world.tap("delete:e"), world.tap("delete:e"))
+    assert world.google.writes == [("delete", "none")]
+    assert world.telegram.texts == ["Deleted Review, 2027-01-04, all day."]
+    assert sorted(world.telegram.answered) == ["", BUSY]
+    assert 'They tapped Delete. The app said: "Deleted Review' in await world.store.take_note()
+    assert await world.store.unfinished_claims(world.clock(), 0) == []
+
+
+async def test_confirm_changes_the_event_and_emails_the_guests_once(world):
+    await event_request(world, "change", guests=True)
+    await world.tap("confirm:e")
+    await world.tap("confirm:e")
+    assert world.google.writes == [("patch", "all")]
+    [text] = world.telegram.texts
+    assert text.startswith("Changed Retro") and "email the guests" in text
+    assert world.telegram.answered[-1].startswith(EXPIRED)
+    assert "They tapped Confirm" in await world.store.take_note()
+
+
+@pytest.mark.parametrize(
+    ("action", "tap", "label"), [("delete", "delete", "Keep"), ("change", "confirm", "Cancel")]
+)
+async def test_keep_leaves_the_event_alone(world, action, tap, label):
+    await event_request(world, action, guests=True)
+    await world.tap("keep:e")
+    await world.tap(f"{tap}:e")
+    [text] = world.telegram.texts
+    assert "Review" in text and "Nothing was" in text
+    assert world.google.writes == [] and world.telegram.answered[-1].startswith(EXPIRED)
+    # The button says Cancel for a change, although both are the same action.
+    assert f"They tapped {label}." in await world.store.take_note()
+
+
+async def test_an_event_changed_since_the_question_is_left_alone(world):
+    await event_request(world, guests=True)
+    world.google.events_by_id["e"]["etag"] = "newer"
+    await world.tap("delete:e")
+    await world.tap("delete:e")
+    [text] = world.telegram.texts
+    assert "changed since" in text and "Nothing was deleted" in text
+    assert world.google.writes == [] and world.telegram.cleared == [7, 7]
+
+
+async def test_old_event_buttons_do_nothing(world):
+    await event_request(world)
+    world.clock.now = NOW + timedelta(hours=24, minutes=1)
+    for name in ("delete", "confirm", "keep"):
+        await world.tap(f"{name}:e")
+    assert len(world.telegram.answered) == 3
+    assert all(a.startswith(EXPIRED) for a in world.telegram.answered)
+    assert world.google.writes == [] and world.telegram.sent == []
+
+
+@pytest.mark.parametrize(("action", "label"), [("delete", "Delete"), ("change", "Confirm")])
+@pytest.mark.parametrize("failure", ["read", "limit"])
+async def test_an_event_button_works_again_after_a_temporary_failure(world, action, label, failure):
+    await event_request(world, action, guests=True)
+    if failure == "read":
+        world.google.errors = [TimeoutError("c1")]
+    else:
+        name = "delete" if action == "delete" else "patch"
+        world.google.before[name] = [http_error(429) for _ in range(3)]
+    await world.tap(f"{label.lower()}:e")
+    [text] = world.telegram.texts
+    assert "Nothing was" in text and f"tap {label} again" in text
+    assert world.telegram.cleared == [] and world.google.writes == []
+    assert await world.store.unfinished_claims(world.clock(), 0) == []
+
+    await world.tap(f"{label.lower()}:e", id="second")
+    assert len(world.google.writes) == 1 and world.telegram.cleared == [7]
+
+
+@pytest.mark.parametrize(("action", "name"), [("delete", "delete"), ("change", "confirm")])
+async def test_a_failed_tap_that_is_delivered_again_does_nothing(world, action, name):
+    """The owner has read that nothing was done, and that the button still works."""
+    await event_request(world, action, guests=True)
+    for id in ("first", "second"):
+        world.google.errors = [TimeoutError()]
+        await world.tap(f"{name}:e", id=id)
+    before = len(world.telegram.texts)
+    for id in ("first", "second"):
+        await world.tap(f"{name}:e", id=id)
+        assert world.telegram.answered[-1].startswith(EXPIRED)
+    assert world.google.writes == [] and world.telegram.cleared == []
+    assert len(world.telegram.texts) == before
+
+    await world.tap(f"{name}:e", id="third")
+    assert len(world.google.writes) == 1 and world.telegram.cleared == [7]
+
+
+async def test_a_temporary_failure_does_not_make_the_button_last_longer(world):
+    await event_request(world)
+    world.google.errors = [TimeoutError()]
+    await world.tap("delete:e")
+    world.clock.now = NOW + timedelta(hours=24, minutes=1)
+    await world.tap("delete:e", id="second")
+    assert world.google.writes == [] and world.telegram.answered[-1].startswith(EXPIRED)
+
+
+async def test_a_button_that_cannot_be_put_back_is_not_offered_again(world, monkeypatch):
+    await event_request(world)
+    world.google.errors = [TimeoutError()]
+
+    async def fail(*_):
+        raise ConnectionError
+
+    monkeypatch.setattr(world.store, "save_event_request", fail)
+    assert await world.tap("delete:e") == 200
+    [text] = world.telegram.texts
+    assert "Nothing was deleted" in text and "Ask me again" in text and "tap" not in text
+    assert world.telegram.cleared == [7]
+
+
+@pytest.mark.parametrize("unexpected", [False, True])
+async def test_an_unknown_result_is_reported_and_not_repeated(world, monkeypatch, unexpected):
+    await event_request(world, guests=True)
+    if unexpected:
+
+        async def fail(*_):
+            raise KeyError("c1")
+
+        monkeypatch.setattr(world.calendars, "carry_out", fail)
+    else:
+        world.google.before["delete"] = [http_error(503) for _ in range(3)]
+    await world.tap("delete:e")
+    await world.tap("delete:e")
+    [text] = world.telegram.texts
+    assert "couldn't confirm" in text and "may have been emailed" in text and "c1" not in text
+    assert world.telegram.cleared == [7, 7]
+    assert await world.store.unfinished_claims(world.clock(), 0) == []
+
+
+def tap_during_the_work(world, monkeypatch, data: str) -> None:
+    """The next tap on Delete or Confirm is followed by another one before it is done."""
+    carry_out = world.calendars.carry_out
+
+    async def tapped_again(request) -> str:
+        monkeypatch.setattr(world.calendars, "carry_out", carry_out)
+        await world.tap(data, id="during")
+        return await carry_out(request)
+
+    monkeypatch.setattr(world.calendars, "carry_out", tapped_again)
+
+
+@pytest.mark.parametrize(
+    ("action", "name", "other"),
+    [
+        ("delete", "delete", "delete"),
+        ("delete", "delete", "keep"),
+        ("change", "confirm", "confirm"),
+        ("change", "confirm", "keep"),
+    ],
+)
+async def test_a_tap_during_one_that_fails_keeps_the_buttons(
+    world, monkeypatch, action, name, other
+):
+    await event_request(world, action, guests=True)
+    tap_during_the_work(world, monkeypatch, f"{other}:e")
+    world.google.errors = [TimeoutError()]
+    await world.tap(f"{name}:e", id="first")
+    [text] = world.telegram.texts
+    assert f"tap {name.capitalize()} again" in text and world.telegram.answered == [BUSY, ""]
+    assert world.telegram.cleared == [] and world.google.writes == []
+    # The button that the message names is there, works once, and then goes.
+    await world.tap(f"{name}:e", id="later")
+    await world.tap(f"{name}:e", id="last")
+    assert len(world.google.writes) == 1 and world.telegram.cleared == [7, 7]
+    assert world.telegram.answered[-1].startswith(EXPIRED)
+
+
+@pytest.mark.parametrize("other", ["delete", "keep"])
+async def test_a_tap_during_one_that_succeeds_leaves_no_buttons(world, monkeypatch, other):
+    await event_request(world)
+    tap_during_the_work(world, monkeypatch, f"{other}:e")
+    await world.tap("delete:e", id="first")
+    assert world.google.writes == [("delete", "none")] and world.telegram.cleared == [7]
+    assert world.telegram.texts == ["Deleted Review, 2027-01-04, all day."]
+    assert world.telegram.answered == [BUSY, ""]
+
+
+async def test_a_tap_just_before_the_first_one_fails_keeps_the_buttons(world, monkeypatch):
+    """It was refused during the work, and looks why only when the button works again."""
+    await event_request(world)
+    request = await world.store.get_event_request("e")
+
+    async def refused(*_):
+        return None
+
+    monkeypatch.setattr(world.store, "claim_event_request", refused)
+    await world.store.save_event_request(replace(request, failed_taps=["first"]))
+    await world.tap("delete:e", id="second")
+    assert world.telegram.answered == [BUSY] and world.telegram.cleared == []
+
+
+async def test_an_event_button_is_unfinished_only_while_it_runs(world, monkeypatch):
+    """If the service dies in between, /tick finds the claim and tells the user."""
+    await event_request(world)
+    during, carry_out = [], world.calendars.carry_out
+
+    async def watched(request) -> str:
+        during.extend(await world.store.unfinished_claims(world.clock(), 0))
+        return await carry_out(request)
+
+    monkeypatch.setattr(world.calendars, "carry_out", watched)
+    await world.tap("delete:e")
+    assert [c.id for c in during] == ["e"]
+    assert await world.store.unfinished_claims(world.clock(), 0) == []
+
+
+async def test_snooze_of_an_event_that_telegram_delivers_twice(world):
+    world.google.add("c1", "e", "2026-12-25T12:00:00Z", "2026-12-25T13:00:00Z", summary="Dentist")
+    link = EventLink("c1", "e", minutes_before=180)
+    schedule = Schedule("r", "Dentist", "event_reminder", NOW, event=link)
+    await world.store.save_schedule(schedule)
+    assert (await world.http.post("/tick", headers=token())).status_code == 200
+    data = world.telegram.button("Snooze")
+    world.google.errors = [TimeoutError("c1")]  # The known start will do.
+    await asyncio.gather(world.tap(data), world.tap(data))
+    await world.tap(data)
+    assert world.telegram.texts == [
+        "Reminder: Dentist at 13:00",
+        "I'll remind you on 2026-12-25 11:00.",
+    ]
+    assert world.telegram.answered.count("") == 1
+    assert len(await world.store.schedules()) == 2
+
+
+async def test_snooze_of_a_started_event_can_be_tried_again_if_it_was_not_read(world):
+    world.google.add("c1", "e", "2026-12-25T10:00:00Z", "2026-12-25T13:00:00Z", summary="Dentist")
+    link = EventLink("c1", "e", minutes_before=60)
+    await world.store.save_schedule(Schedule("r", "Dentist", "event_reminder", NOW, event=link))
+    await world.schedules.tick()
+    data = world.telegram.button("Snooze")
+    world.clock.now = NOW + timedelta(minutes=61)
+    world.google.errors = [TimeoutError("c1")]
+    await world.tap(data)
+    assert "Tap the button to try again" in world.telegram.texts[-1]
+    assert world.telegram.cleared == []
+    await world.tap(data)
+    assert "has already started" in world.telegram.texts[-1]
 
 
 async def test_stop_sets_flag(world):

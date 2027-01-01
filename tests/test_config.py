@@ -81,6 +81,43 @@ def test_drive_user_token_is_optional():
     assert Settings.from_env(env).drive_user_token == '{"a": 1}'
 
 
+def test_calendars_are_read_in_order():
+    assert Settings.from_env(FULL_ENV | {"CALENDAR_IDS": '["b", "a"]'}).calendar_ids == ("b", "a")
+    assert Settings.from_env(FULL_ENV).calendar_ids == ()
+    assert Settings.from_env(FULL_ENV | {"CALENDAR_IDS": ""}).calendar_ids == ()
+
+
+@pytest.mark.parametrize("value", ["abc", '{"a": 1}', "[1]", '[""]', '["  "]'])
+def test_calendar_ids_must_be_a_list_of_texts(value):
+    with pytest.raises(ValueError, match="CALENDAR_IDS") as caught:
+        Settings.from_env(FULL_ENV | {"CALENDAR_IDS": value})
+    assert value not in str(caught.value)
+    # A traceback in the log would show the value through the error behind this one.
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__ or caught.value.__context__ is None
+
+
+def test_a_calendar_listed_twice_counts_once():
+    env = FULL_ENV | {"CALENDAR_IDS": '["b", "a", "b"]'}
+    assert Settings.from_env(env).calendar_ids == ("b", "a")
+
+
+def test_spaces_around_a_calendar_id_are_removed():
+    env = FULL_ENV | {"CALENDAR_IDS": '[" b ", "a\\n", "b"]'}
+    assert Settings.from_env(env).calendar_ids == ("b", "a")
+
+
+def test_repr_hides_calendar_ids():
+    env = FULL_ENV | {"CALENDAR_IDS": '["ada@example.com"]'}
+    assert "ada@example.com" not in repr(Settings.from_env(env))
+
+
+def test_the_assistants_address_is_read():
+    address = "assistant@PROJECT_ID.iam.gserviceaccount.com"
+    assert Settings.from_env(FULL_ENV | {"ASSISTANT_EMAIL": address}).assistant_email == address
+    assert Settings.from_env(FULL_ENV).assistant_email == ""
+
+
 def test_bad_owner_id_is_named():
     with pytest.raises(ValueError, match="OWNER_ID"):
         Settings.from_env(FULL_ENV | {"OWNER_ID": "me"})
@@ -127,6 +164,8 @@ def test_default_limits():
         daily_runs=100,
         approval_hours=24,
         idle_hours=4,
+        calendar_days=62,
+        calendar_events=200,
     )
 
 

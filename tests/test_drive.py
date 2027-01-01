@@ -2,12 +2,21 @@ import json
 import time
 from typing import Any
 
+import google.auth
 import pytest
+from google.auth.credentials import AnonymousCredentials
 from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 
 from assistant.creator import DRIVE_FILE_SCOPE, Creator, HeadersNotSaved, SignInNeeded
-from assistant.drive import DriveFile, Folder, NotInFolder, call_google, services_for
+from assistant.drive import (
+    DriveFile,
+    Folder,
+    NotInFolder,
+    calendar_service,
+    call_google,
+    services_for,
+)
 from tests.fakes import FakeDrive, FakeRequest, http_error
 
 ROOT = "root"
@@ -232,3 +241,32 @@ async def test_failed_headers_name_the_file_that_was_created(creator, sheets, fo
     with pytest.raises(HeadersNotSaved) as caught:
         await creator.create_sheet("Books", ["title"])
     assert caught.value.file in await folder.files()
+
+
+# Calendar
+
+
+@pytest.fixture
+def asked(monkeypatch) -> list:
+    """The scopes of each sign-in."""
+    scopes: list = []
+
+    def default(**options):
+        scopes.append(options.get("scopes"))
+        return AnonymousCredentials(), "another-project"
+
+    monkeypatch.setattr(google.auth, "default", default)
+    return scopes
+
+
+def test_the_calendar_uses_only_its_own_scope(asked):
+    calendar_service()
+    assert asked == [["https://www.googleapis.com/auth/calendar.events"]]
+
+
+def test_each_calendar_request_has_its_own_connection(asked):
+    events = calendar_service(7).events()
+    first, second = events.list(calendarId="a"), events.list(calendarId="a")
+    assert "/calendar/v3/" in first.uri
+    assert first.http.http is not second.http.http
+    assert first.http.http.timeout == 7

@@ -21,6 +21,7 @@ from google.oauth2 import id_token
 from assistant import queue as queue_module
 from assistant.config import Limits
 from assistant.drive import Folder
+from assistant.event_links import Followers
 from assistant.runner import RunRequest
 from assistant.sheets import CellChange, Sheets
 from assistant.store import MemoryStore
@@ -44,6 +45,8 @@ ENV = {
     "OWNER_NAME": "Ada",
     "TIME_ZONE": "Asia/Kolkata",
     "LIMIT_GOOGLE_CALL": "7",
+    "CALENDAR_IDS": '["home", "work"]',
+    "ASSISTANT_EMAIL": "bot@example.com",
 }
 
 
@@ -92,6 +95,8 @@ async def test_bot_signs_in_with_full_drive_and_sheets_access(main, scopes):
         "https://www.googleapis.com/auth/drive",
         "https://www.googleapis.com/auth/spreadsheets",
     } in scopes
+    # On its own, so that neither sign-in can do what the other does.
+    assert {"https://www.googleapis.com/auth/calendar.events"} in scopes
 
 
 async def test_each_client_gets_its_own_setting(main, monkeypatch):
@@ -107,10 +112,26 @@ async def test_each_client_gets_its_own_setting(main, monkeypatch):
         monkeypatch.setattr(main, name, make)
 
     names = ["AsyncClient", "Telegram", "Folder", "Creator", "AsyncAnthropic", "Queue"]
-    for name in [*names, "create_app"]:
+    for name in [*names, "calendar_service", "Calendars", "Schedules", "create_app"]:
         record(name)
+    make_agent = main.ClaudeAgent
+    contexts = []
+
+    def agent(claude: Any, registry: Any, context: Any, *rest: Any) -> Any:
+        contexts.append(context("r1"))
+        return make_agent(claude, registry, context, *rest)
+
+    monkeypatch.setattr(main, "ClaudeAgent", agent)
     main.build(ENV)
 
+    assert made["calendar_service"][0] == (7,)
+    ids, address, seconds, zone, limits = made["Calendars"][0][1:]
+    assert (ids, address, seconds) == (("home", "work"), "bot@example.com", 7)
+    assert (zone.key, limits.google_call) == ("Asia/Kolkata", 7)
+    assert isinstance(made["Calendars"][1]["follow"], Followers)
+    [context] = contexts
+    assert made["Schedules"][1]["calendars"] is context.calendars
+    assert context.calendars.ids == ("home", "work")
     assert made["AsyncClient"][1] == {"project": "the-project"}
     assert made["Telegram"][0][:2] == ("the-telegram-token", 42)
     assert made["Folder"][0][1:] == ("the-folder", 7)
@@ -167,6 +188,15 @@ def test_terraform_passes_the_owner_settings():
     service = (VARIABLES.parent / "service.tf").read_text()
     for name in ("OWNER_NAME", "TIME_ZONE", "DECIMAL_SEPARATOR", "INSTRUCTIONS"):
         assert re.search(rf"^\s*{name}\s*=", service, re.MULTILINE), name
+
+
+def test_terraform_passes_the_calendar_settings():
+    service = (VARIABLES.parent / "service.tf").read_text()
+    for name, value in (
+        ("CALENDAR_IDS", "jsonencode(var.calendar_ids)"),
+        ("ASSISTANT_EMAIL", "data.google_service_account.assistant.email"),
+    ):
+        assert re.search(rf"^\s*{name}\s*=\s*{re.escape(value)}$", service, re.MULTILINE), name
 
 
 # Google returns only the fields that were asked for

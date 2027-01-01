@@ -414,6 +414,14 @@ async def test_saved_reminder_is_named_when_a_run_fails(runner, telegram, agent,
         assert "No files were changed" not in text
 
 
+async def test_an_event_in_doubt_is_named_when_a_run_fails(runner, telegram, agent, store):
+    doubt = "The new event Dentist may have been saved. Please check the calendar."
+    agent.during = lambda: store.set_unsure("tg-1", doubt)
+    agent.error = AgentError("No.")
+    await runner.handle(REQUEST)
+    assert telegram.texts[-1] == f"No.\n{doubt}"
+
+
 async def test_saved_reminder_is_named_even_if_the_sheet_cannot_be_checked(
     runner, telegram, agent, store, sheets, monkeypatch
 ):
@@ -551,6 +559,7 @@ async def test_stall_after_a_stop_does_not_hold_up_the_message(
     assert "180 seconds" in telegram.texts[-1]
     if name in ("edits_for_run", "get_run"):
         assert "couldn't check whether it changed anything" in telegram.texts[-1]
+        assert "Please check the sheet or the calendar." in telegram.texts[-1]
 
 
 @pytest.mark.parametrize("name", ["append_messages", "edits_for_run", "finish_run"])

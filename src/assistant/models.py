@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime, time
-from typing import Literal
+from typing import Any, Literal
 
 type EditStatus = Literal["writing", "applied", "undone", "failed", "unknown", "skipped"]
 type RequestStatus = Literal["waiting", "approved", "cancelled"]
@@ -74,6 +74,41 @@ class PendingFile:
     expires_at: datetime
     status: RequestStatus = "waiting"
     claimed_at: datetime | None = None
+    failed_taps: list[str] = field(default_factory=list)  # as for PendingEvent
+
+
+@dataclass
+class PendingEvent:
+    """A change or deletion of an event, waiting for Confirm or Delete, or for Cancel or Keep.
+
+    `version` is of the event and its series as shown. `body` is Google's, and empty to delete. For
+    a change to "following", it is the whole new series.
+    """
+
+    id: str
+    action: Literal["change", "delete"]
+    scope: Literal["this", "following", "all"]
+    calendar_id: str
+    event_id: str
+    version: str
+    title: str
+    body: dict[str, Any]
+    tell: bool  # Google emails the guests
+    expires_at: datetime
+    status: RequestStatus = "waiting"
+    claimed_at: datetime | None = None
+    # Telegram's IDs of taps that did nothing. It can deliver one again, which must not count.
+    failed_taps: list[str] = field(default_factory=list)
+    # For more than one event of a series:
+    series_id: str = ""
+    split: str = ""  # for "following", the original start of its first event, in local time
+    risks: str = ""  # the mark of what the message warned about
+    by_plan: bool = False  # events may have been moved by hand to the other side of the split
+
+    @property
+    def labels(self) -> tuple[str, str]:
+        """Of the button that does it, and of the one that doesn't."""
+        return ("Delete", "Keep") if self.action == "delete" else ("Confirm", "Cancel")
 
 
 @dataclass
@@ -86,6 +121,8 @@ class Run:
     stop_requested: bool = False
     request: str = ""  # shortened
     actions: list[str] = field(default_factory=list)  # what it completed outside the sheets
+    # What it may have saved in the calendar, in words, until it is known. Empty if nothing.
+    unsure: str = ""
 
 
 @dataclass
@@ -142,15 +179,53 @@ class SheetCheck:
 
 
 @dataclass
+class EventLink:
+    """Which event a reminder is about, when to remind, and what is known and was said so far.
+
+    The series ID, start and zone, and for one event also its ID and original start, stay as they
+    were when the link was made, to compare a series that moved with them. With `every`, `event_id`,
+    `original_start` (then a key of `announced`) and the fields from `title` to `remind_at` are
+    about the next occurrence that wasn't announced yet, or the last one if all were.
+
+    A snoozed copy of one with `every` is for one event, but has a key as `original_start`. Its
+    `announced` is empty until it waits for its original to say that the event moved or is gone.
+    """
+
+    calendar_id: str
+    event_id: str
+    series_id: str = ""
+    every: bool = False
+    original_start: str = ""
+    series_start: str = ""
+    minutes_before: int | None = None  # this one, or both of the next two
+    days_before: int | None = None
+    at: time | None = None  # the owner's local time
+    title: str = ""
+    place: str = ""
+    starts_at: datetime | None = None
+    all_day: bool = False
+    remind_at: datetime | None = None  # shown in lists; the schedule's next_at is the next look
+    # The start that was last announced, by occurrence. The keys are for event_reminders.py.
+    announced: dict[str, datetime] = field(default_factory=dict)
+    paused: bool = False  # the calendar can't be opened, and the owner was told
+    snooze_of: str = ""  # for a snoozed copy: the ID of the schedule it was sent for
+    looked_at: datetime | None = None  # when the events were last read
+    series_zone: str = ""  # of the series when the link was made
+    # Series split off this one, by ID, with the key of the first occurrence of each.
+    split_off: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class Schedule:
     id: str
     title: str
-    kind: Literal["reminder", "sheet_check"]
+    kind: Literal["reminder", "sheet_check", "event_reminder"]
     next_at: datetime
     repeat: Repeat | None = None
     text: str = ""
     check: SheetCheck | None = None
     lease_until: datetime | None = None
+    event: EventLink | None = None  # for an event_reminder, which has no repeat, text or check
 
 
 @dataclass

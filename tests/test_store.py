@@ -2,6 +2,7 @@ import asyncio
 import os
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
+from functools import partial
 from uuid import uuid4
 
 import pytest
@@ -10,9 +11,11 @@ from google.api_core.exceptions import Aborted
 from assistant.models import (
     CellChange,
     EditRecord,
+    EventLink,
     Notice,
     NoticeRow,
     PendingEdit,
+    PendingEvent,
     PendingFile,
     Prompt,
     Repeat,
@@ -68,26 +71,38 @@ def pending(id: str, expires_at: datetime = LATER) -> PendingEdit:
     )
 
 
+def event_request(id: str, expires_at: datetime = LATER) -> PendingEvent:
+    # None clears a field at Google, so it must come back as None.
+    body = {"summary": "Przegląd", "start": {"dateTime": "2027-01-04T14:00:00", "date": None}}
+    return PendingEvent(
+        id, "change", "following", "c1", "e1", "v1", "Review", body, True, expires_at,
+        series_id="s1", split="2027-01-18T14:00:00+01:00", risks="m1", by_plan=True,
+    )  # fmt: skip
+
+
 def schedule(id: str, next_at: datetime = NOW, **fields) -> Schedule:
     values = {"kind": "reminder", "repeat": None, "text": "call", "check": None} | fields
     return Schedule(id=id, title=f"title {id}", next_at=next_at, lease_until=None, **values)
 
 
+async def settled(call):
+    """The result of a transaction that runs at the same time as another.
+
+    The emulator is slow to release locks, so it can run out of attempts. Nothing was saved then,
+    so it is made again.
+    """
+    for _ in range(3):
+        try:
+            return await call()
+        except ValueError as error:
+            if not isinstance(error.__cause__, Aborted):
+                raise
+    return await call()
+
+
 async def claim_at_once(claim) -> list:
     """Run the same claim three times together and return the ones that succeeded."""
-
-    async def settled():
-        # The emulator is slow to release locks, so a claim can run out of attempts. Nothing was
-        # saved then, so it is made again.
-        for _ in range(3):
-            try:
-                return await claim()
-            except ValueError as error:
-                if not isinstance(error.__cause__, Aborted):
-                    raise
-        return await claim()
-
-    return [r for r in await asyncio.gather(settled(), settled(), settled()) if r]
+    return [r for r in await asyncio.gather(*(settled(claim) for _ in range(3))) if r]
 
 
 # Runs
@@ -172,6 +187,22 @@ async def test_run_keeps_its_completed_actions(store):
     [stuck] = await store.stuck_runs(NOW + timedelta(seconds=240), 240)
     assert stuck.actions == expected
     await store.record_action("gone", "x")
+    assert await store.get_run("gone") is None
+
+
+async def test_run_keeps_what_it_was_writing_until_that_is_recorded(store):
+    await store.claim_run("r1", "chat", NOW)
+    assert (await store.get_run("r1")).unsure == ""
+    await store.set_unsure("r1", "The event may have been saved.")
+    [stuck] = await store.stuck_runs(NOW + timedelta(seconds=240), 240)
+    assert stuck.unsure == "The event may have been saved."
+    await store.record_action("r1", "Created the event")
+    run = await store.get_run("r1")
+    assert (run.unsure, run.actions) == ("", ["Created the event"])
+    await store.set_unsure("r1", "x")
+    await store.set_unsure("r1", "")
+    assert (await store.get_run("r1")).unsure == ""
+    await store.set_unsure("gone", "x")
     assert await store.get_run("gone") is None
 
 
@@ -388,8 +419,50 @@ async def test_file_request_claimed_once_and_expires(store):
     claimed = await store.claim_file_request("n1", "approved", NOW)
     assert claimed == PendingFile("n1", "Książki", ["tytuł", "autor"], LATER, "approved", NOW)
     assert await store.claim_file_request("n1", "approved", NOW) is None
+    assert await store.get_file_request("n1") == claimed
+    assert await store.get_file_request("missing") is None
     await store.save_file_request(PendingFile("n2", "x", [], NOW))
     assert await store.claim_file_request("n2", "approved", NOW) is None
+
+
+async def test_event_request_claimed_once_and_expires(store):
+    await store.save_event_request(event_request("e1"))
+    claimed = await store.claim_event_request("e1", "approved", NOW)
+    assert claimed == replace(event_request("e1"), status="approved", claimed_at=NOW)
+    assert await store.claim_event_request("e1", "approved", NOW) is None
+    await store.save_event_request(event_request("e2", NOW))
+    assert await store.claim_event_request("e2", "approved", NOW) is None
+    assert await store.claim_event_request("missing", "approved", NOW) is None
+
+
+async def test_simultaneous_taps_on_an_event_have_one_winner(store):
+    await store.save_event_request(event_request("e1"))
+    claims = await claim_at_once(lambda: store.claim_event_request("e1", "approved", NOW))
+    assert len(claims) == 1
+
+
+async def test_an_event_request_can_wait_again(store):
+    await store.save_event_request(event_request("e1"))
+    first = await store.claim_event_request("e1", "approved", NOW)
+    await store.save_event_request(replace(first, status="waiting", claimed_at=None))
+    assert await store.unfinished_claims(LATER, 300) == []
+    second = await store.claim_event_request("e1", "approved", NOW + timedelta(minutes=1))
+    assert second and second.expires_at == LATER
+    assert not await store.finish_claim(first)
+    assert await store.unfinished_claims(LATER, 300) == [second]
+
+
+async def test_a_failed_tap_cannot_claim_its_event_request_again(store):
+    """Telegram may deliver it once more, after the user read that nothing was done."""
+    request = replace(event_request("e1"), failed_taps=["t1", "t2"])
+    await store.save_event_request(request)
+    assert await store.get_event_request("e1") == request
+    for tap in ("t1", "t2"):
+        assert await store.claim_event_request("e1", "approved", NOW, tap) is None
+    assert await store.get_event_request("e1") == request
+    claimed = await store.claim_event_request("e1", "approved", NOW, "t3")
+    assert claimed and claimed.failed_taps == ["t1", "t2"]
+    assert await store.get_event_request("missing") is None
 
 
 async def test_notice_claimed_once(store):
@@ -398,6 +471,35 @@ async def test_notice_claimed_once(store):
     notice = await store.claim_notice("n1", NOW)
     assert notice == Notice("n1", "s1", rows, LATER, used=True, claimed_at=NOW)
     assert await store.claim_notice("n1", NOW) is None
+
+
+def notice_row(text: str) -> NoticeRow:
+    return NoticeRow("", "", "", "", "", text)
+
+
+async def test_open_notices_are_neither_used_nor_expired(store):
+    for id in ("n1", "n2"):
+        await store.save_notice(Notice(id, "s1", [notice_row("a")], LATER))
+    await store.save_notice(Notice("old", "s1", [], NOW))
+    await store.claim_notice("n2", NOW)
+    assert await store.open_notices(NOW) == [Notice("n1", "s1", [notice_row("a")], LATER)]
+
+
+async def test_the_rows_of_a_notice_are_replaced_only_as_they_were_read(store):
+    await store.save_notice(Notice("n1", "s1", [notice_row("a")], LATER))
+    read = await store.get_notice("n1")
+    assert await store.replace_rows(read, [notice_row("b")])
+    assert (await store.get_notice("n1")).rows == [notice_row("b")]
+    assert not await store.replace_rows(read, [notice_row("c")])
+    # A tap that read the old rows doesn't use them.
+    copy = schedule("snooze-n1", LATER)
+    assert await store.claim_notice("n1", NOW, [copy], read=read.rows) is None
+    assert await store.schedules() == []
+    now = await store.get_notice("n1")
+    assert await store.claim_notice("n1", NOW, [copy], read=now.rows)
+    assert not await store.replace_rows(now, [notice_row("c")])
+    assert not await store.replace_rows(Notice("gone", "s1", [], LATER), [])
+    assert (await store.get_notice("n1")).rows == [notice_row("b")]
 
 
 async def test_notice_expires(store):
@@ -429,11 +531,13 @@ async def test_prompt_and_notice_are_read_without_a_claim(store):
 async def test_claims_left_unfinished_are_found(store):
     await store.save_pending(pending("p1"))
     await store.save_file_request(PendingFile("f1", "Books", ["title"], LATER))
+    await store.save_event_request(event_request("e1"))
     await store.save_notice(Notice("n1", "s1", [], LATER))
     await store.save_notice(Notice("untouched", "s1", [], LATER))
     claimed = [
         await store.claim_pending("p1", "approved", NOW),
         await store.claim_file_request("f1", "approved", NOW),
+        await store.claim_event_request("e1", "approved", NOW),
         await store.claim_notice("n1", NOW),
     ]
     assert await store.unfinished_claims(NOW + timedelta(seconds=299), 300) == []
@@ -451,8 +555,10 @@ async def test_claims_left_unfinished_are_found(store):
 async def test_cancelled_requests_have_nothing_left_to_finish(store):
     await store.save_pending(pending("p1"))
     await store.save_file_request(PendingFile("f1", "Books", ["title"], LATER))
+    await store.save_event_request(event_request("e1"))
     await store.claim_pending("p1", "cancelled", NOW)
     await store.claim_file_request("f1", "cancelled", NOW)
+    await store.claim_event_request("e1", "cancelled", NOW)
     assert await store.unfinished_claims(LATER, 300) == []
 
 
@@ -471,15 +577,17 @@ async def test_finishing_a_missing_claim_does_nothing(store):
     assert not await store.finish_claim(Notice("gone", "s1", [], LATER, True, NOW))
 
 
-async def test_notice_claim_saves_the_snoozed_copy(store):
-    copy = schedule("snooze-n1", NOW + timedelta(hours=1))
+async def test_notice_claim_saves_the_snoozed_copies(store):
+    later = NOW + timedelta(hours=1)
+    copies = [schedule("snooze-n1", later), schedule("snooze-n1-2", later)]
     await store.save_notice(Notice("n1", "s1", [], LATER))
-    assert await store.claim_notice("n1", NOW, copy)
-    assert await store.schedules() == [copy]
+    assert await store.claim_notice("n1", NOW, copies)
+    assert await store.schedules() == copies
     assert await store.unfinished_claims(LATER, 300) == []
-    # A second tap must not bring it back once it was sent or cancelled.
-    await store.delete_schedule("snooze-n1")
-    assert await store.claim_notice("n1", NOW, copy) is None
+    # A second tap must not bring them back once they were sent or cancelled.
+    for copy in copies:
+        await store.delete_schedule(copy.id)
+    assert await store.claim_notice("n1", NOW, copies) is None
     assert await store.schedules() == []
 
 
@@ -489,7 +597,7 @@ async def test_notice_claim_saves_the_snoozed_copy(store):
         (Run("r1", "chat", "running", NOW), {"request", "actions"}),
         (edit("e1"), {"old_shown", "row"}),
         (pending("p1"), {"rows", "claimed_at"}),
-        (PendingFile("f1", "Books", [], LATER), {"claimed_at"}),
+        (PendingFile("f1", "Books", [], LATER), {"claimed_at", "failed_taps"}),
         (Prompt("c1", ["All"], LATER), {"question", "request"}),
         (Notice("n1", "s1", [], LATER), {"claimed_at"}),
     ],
@@ -536,6 +644,133 @@ async def test_schedule_round_trip(store):
     await store.save_schedule(full)
     [loaded] = await store.schedules()
     assert loaded == full
+
+
+def event_link(**fields) -> EventLink:
+    values = {
+        "series_id": "s1",
+        "every": True,
+        "original_start": "2026-12-25T09:30:00+00:00",
+        "days_before": 1,
+        "at": time(18, 0),
+        "title": "Przegląd",
+        "starts_at": NOW,
+        "remind_at": LATER,
+        "announced": {"2026-12-25T09:30:00+00:00": NOW, "2026-12-26": LATER},
+        "looked_at": NOW,
+        "series_zone": "Europe/Warsaw",
+        "split_off": {"s1_R20270118T130000": "2027-01-18T14:00:00"},
+    }
+    return EventLink("c1", "e1", **(values | fields))
+
+
+async def test_event_reminder_round_trip(store):
+    full = schedule("s1", kind="event_reminder", event=event_link())
+    await store.save_schedule(full)
+    assert await store.schedules() == [full]
+    assert await store.lease_due(NOW, 60) == [replace(full, lease_until=NOW + timedelta(0, 60))]
+
+
+async def test_schedule_saved_before_event_reminders_still_loads(store):
+    doc = to_doc(schedule("s1"))
+    del doc["event"]
+    if isinstance(store, MemoryStore):
+        store._docs["schedules"]["s1"] = doc
+    else:
+        await store._schedules.document("s1").set(doc)
+    assert await store.schedules() == [schedule("s1")]
+    assert await store.lease_due(NOW, 60)
+    assert await store.move_schedule("s1", NOW, LATER)
+    assert await store.schedules() == [schedule("s1", LATER)]
+
+
+async def test_a_failed_tap_cannot_claim_its_file_request_again(store):
+    request = PendingFile("f1", "Books", [], LATER, failed_taps=["t1"])
+    await store.save_file_request(request)
+    assert await store.claim_file_request("f1", "approved", NOW, "t1") is None
+    assert await store.get_file_request("f1") == request
+    assert await store.claim_file_request("f1", "approved", NOW, "t2")
+
+
+async def test_event_link_is_saved_with_the_move(store):
+    await store.save_schedule(schedule("s1", kind="event_reminder", event=event_link()))
+    sent = event_link(announced={"2026-12-27T09:30:00+00:00": LATER}, paused=True)
+    # Someone else moved it first, so neither is saved.
+    assert not await store.move_schedule(
+        "s1", NOW - timedelta(minutes=1), LATER, sent, event_link()
+    )
+    [kept] = await store.schedules()
+    assert (kept.next_at, kept.event) == (NOW, event_link())
+    assert await store.move_schedule("s1", NOW, LATER, event=sent, read=event_link())
+    [moved] = await store.schedules()
+    assert (moved.next_at, moved.event) == (LATER, sent)
+    # Without a link, the saved one stays.
+    assert await store.move_schedule("s1", LATER, NOW)
+    [moved] = await store.schedules()
+    assert (moved.next_at, moved.event) == (NOW, sent)
+    assert await store.move_schedule("s1", NOW, None, event=sent, read=sent)
+    assert await store.schedules() == []
+
+
+async def test_event_link_is_saved_only_over_the_one_that_was_read(store):
+    old, split = event_link(split_off={}), event_link()
+    await store.save_schedule(schedule("s1", kind="event_reminder", event=old))
+    [read] = await store.lease_due(NOW, 60)
+    # Someone else saves a link while the tick works with the old one. The time stays.
+    assert await store.move_schedule("s1", NOW, NOW, event=split, read=read.event)
+    assert not await store.move_schedule("s1", NOW, LATER, event=old, read=read.event)
+    assert not await store.move_schedule("s1", NOW, None, read=read.event)
+    [kept] = await store.schedules()
+    assert (kept.next_at, kept.event) == (NOW, split)
+    with pytest.raises(ValueError, match="read"):
+        await store.move_schedule("s1", NOW, LATER, event=old)
+    with pytest.raises(ValueError, match="read"):
+        await store.move_schedule("s1", NOW, None)
+    assert await store.move_schedule("s1", NOW, None, read=kept.event)
+    assert await store.schedules() == []
+
+
+async def test_a_split_is_not_saved_while_a_tick_holds_the_schedule(store):
+    old, split = event_link(split_off={}), event_link()
+    await store.save_schedule(schedule("s1", kind="event_reminder", event=old))
+    save = partial(store.move_schedule, "s1", NOW, event=split, read=old)
+    [held] = await store.lease_due(NOW, 60)
+    assert not await save(NOW, free_at=NOW + timedelta(seconds=59))
+    assert await store.schedules() == [held]
+    # The tick itself still can, which ends the lease.
+    sent = replace(old, paused=True)
+    assert await store.move_schedule("s1", NOW, NOW, event=sent, read=old)
+    assert await store.move_schedule("s1", NOW, NOW, event=split, read=sent, free_at=NOW)
+    # A tick that died holds it only until its lease ends.
+    await store.lease_due(NOW, 60)
+    ended = NOW + timedelta(seconds=60)
+    assert await store.move_schedule("s1", NOW, NOW, event=old, read=split, free_at=ended)
+
+
+async def test_event_link_saved_before_a_field_was_added_counts_as_the_one_read(store):
+    link = event_link(split_off={}, series_zone="")
+    doc = to_doc(schedule("s1", kind="event_reminder", event=link))
+    del doc["event"]["split_off"], doc["event"]["series_zone"]
+    if isinstance(store, MemoryStore):
+        store._docs["schedules"]["s1"] = doc
+    else:
+        await store._schedules.document("s1").set(doc)
+    [read] = await store.schedules()
+    assert await store.move_schedule("s1", NOW, LATER, event=event_link(), read=read.event)
+
+
+async def test_simultaneous_saves_of_a_link_have_one_winner(store):
+    await store.save_schedule(schedule("s1", kind="event_reminder", event=event_link()))
+    links = [event_link(title=title) for title in ("one", "two")]
+    saved = await asyncio.gather(
+        *(
+            settled(partial(store.move_schedule, "s1", NOW, NOW, event=link, read=event_link()))
+            for link in links
+        )
+    )
+    assert sorted(saved) == [False, True]
+    [kept] = await store.schedules()
+    assert kept.event == links[saved.index(True)]
 
 
 async def test_schedules_are_listed_by_next_time_and_deleted(store):
@@ -611,7 +846,8 @@ async def test_update_of_the_time_wins_over_a_send_in_progress(store):
 async def test_simultaneous_move_and_cancel_leave_nothing(store):
     await store.save_schedule(schedule("s1", NOW))
     await asyncio.gather(
-        store.move_schedule("s1", NOW, NOW + timedelta(days=1)), store.delete_schedule("s1")
+        settled(lambda: store.move_schedule("s1", NOW, NOW + timedelta(days=1))),
+        settled(lambda: store.delete_schedule("s1")),
     )
     assert await store.schedules() == []
 

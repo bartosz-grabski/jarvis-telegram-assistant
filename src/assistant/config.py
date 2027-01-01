@@ -1,5 +1,6 @@
 """Settings read from environment variables, and the time and usage limits."""
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from zoneinfo import ZoneInfo, available_timezones
@@ -48,6 +49,8 @@ class Limits:
     idle_hours: int = 4
     file_mb: int = 10
     pdf_pages: int = 50
+    calendar_days: int = 62
+    calendar_events: int = 200
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Limits:
@@ -77,6 +80,11 @@ class Settings:
     # JSON of the drive.file sign-in. None means file creation is not set up.
     drive_user_token: str | None = field(default=None, repr=False)
     limits: Limits = field(default_factory=Limits)
+    # New events go in the first. None means the calendar is not set up.
+    # Hidden like the secrets, because an ID is often an email address.
+    calendar_ids: tuple[str, ...] = field(default=(), repr=False)
+    # The bot's own address, which the calendars are shared with.
+    assistant_email: str = ""
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -94,6 +102,8 @@ class Settings:
             owner=Owner.from_env(env),
             drive_user_token=_value(env, "DRIVE_USER_TOKEN") or None,
             limits=Limits.from_env(env),
+            calendar_ids=_calendar_ids(env, "CALENDAR_IDS"),
+            assistant_email=_value(env, "ASSISTANT_EMAIL"),
         )
 
 
@@ -115,6 +125,20 @@ def _time_zone(env: Mapping[str, str], key: str) -> ZoneInfo:
     if value not in available_timezones():
         raise ValueError(f"{key} must be a time zone such as Europe/Warsaw")
     return ZoneInfo(value)
+
+
+def _calendar_ids(env: Mapping[str, str], key: str) -> tuple[str, ...]:
+    """A JSON list. An error must not quote it, because calendar IDs are kept out of logs."""
+    value = _value(env, key)
+    if not value:
+        return ()
+    try:
+        ids = json.loads(value)
+    except ValueError:
+        ids = None
+    if not isinstance(ids, list) or not all(isinstance(i, str) and i.strip() for i in ids):
+        raise ValueError(f"{key} must be a JSON list of calendar IDs")
+    return tuple(dict.fromkeys(i.strip() for i in ids))
 
 
 def _integer(env: Mapping[str, str], key: str) -> int:

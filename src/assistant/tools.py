@@ -1,90 +1,55 @@
-"""The tools Claude can use. Each one is defined once, here, and labelled read or write."""
+"""The tools Claude can use, each labelled read or write. Those for events are in event_tools.py."""
 
-import json
 import logging
-from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, time, timedelta
-from typing import Annotated, Any, Literal, get_args
+from collections.abc import Iterable
+from dataclasses import asdict, replace
+from datetime import datetime, time
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from pydantic import (
     AfterValidator,
-    BaseModel,
-    ConfigDict,
     Field,
     StringConstraints,
     ValidationError,
     model_validator,
 )
 
-from assistant.config import Limits, Owner
-from assistant.creator import Creator
-from assistant.drive import Folder, NotInFolder
+from assistant.calendars import CalendarError
+from assistant.drive import NotInFolder
+from assistant.event_tools import TOOLS as EVENT_TOOLS
+from assistant.event_tools import (
+    ReminderTimes,
+    change_event_reminder,
+    describe_reminder,
+    saved_reminder,
+)
 from assistant.help import help_text
 from assistant.models import CellChange, PendingFile, Prompt, Repeat, Schedule, SheetCheck
-from assistant.reader import Reader, ReadError
+from assistant.reader import ReadError
 from assistant.schedules import next_time
-from assistant.sheets import EditResult, SheetError, Sheets
-from assistant.store import Store
-from assistant.telegram import Button, Telegram
+from assistant.sheets import EditResult, SheetError
+from assistant.telegram import Button
+from assistant.toolkit import (
+    FOR_APPROVAL,
+    WEEKDAYS,
+    Access,
+    Input,
+    Tool,
+    ToolContext,
+    ToolError,
+    ToolOutcome,
+    Weekday,
+    _json,
+    _record,
+)
 
 logger = logging.getLogger(__name__)
 
-Weekday = Literal["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
-WEEKDAYS: tuple[Weekday, ...] = get_args(Weekday)
-
 # How a run's recorded actions start if they only sent the user a message.
-ASKED, FOR_APPROVAL, PROPOSED = "Asked: ", "Sent for approval: ", "Proposed a new sheet: "
+ASKED, PROPOSED = "Asked: ", "Proposed a new sheet: "
 ONLY_SENT = (ASKED, FOR_APPROVAL, PROPOSED)
-
-type Access = Literal["read", "write"]
-type Handler = Callable[[Any, ToolContext], Awaitable[ToolOutcome]]
-
-
-class ToolError(Exception):
-    """The request can't be carried out. The message is written for Claude."""
-
-
-@dataclass(frozen=True)
-class ToolContext:
-    run_id: str
-    sheets: Sheets
-    folder: Folder
-    store: Store
-    telegram: Telegram
-    creator: Creator
-    clock: Callable[[], datetime]
-    limits: Limits = Limits()
-    request: str = ""  # the user's message
-    reader: Reader | None = None
-    owner: Owner = field(kw_only=True)
-
-    def buttons_expire(self) -> datetime:
-        return self.clock() + timedelta(hours=self.limits.approval_hours)
-
-
-@dataclass(frozen=True)
-class ToolOutcome:
-    """`ends_turn` means the run is over and waits for the user."""
-
-    content: str
-    is_error: bool = False
-    ends_turn: bool = False
-
-
-class Input(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-
-@dataclass(frozen=True)
-class Tool:
-    name: str
-    description: str
-    input_model: type[Input]
-    access: Access
-    handler: Handler
 
 
 class Registry:
@@ -115,7 +80,7 @@ class Registry:
             return ToolOutcome(f"Invalid input. {_problems(error)}", is_error=True)
         try:
             return await tool.handler(args, ctx)
-        except (ToolError, SheetError, ReadError, NotInFolder) as error:
+        except (ToolError, SheetError, ReadError, NotInFolder, CalendarError) as error:
             return ToolOutcome(str(error), is_error=True)
         except Exception as error:
             # Only the type: the message could quote file contents.
@@ -124,7 +89,7 @@ class Registry:
             if tool.access == "write":
                 content += (
                     " The change may still have been saved. Don't repeat it before you have "
-                    "checked, for example with read_sheet or list_schedules."
+                    "checked, for example with read_sheet, read_event or list_schedules."
                 )
             return ToolOutcome(content, is_error=True)
 
@@ -133,18 +98,6 @@ def _problems(error: ValidationError) -> str:
     return "; ".join(
         f"{'.'.join(map(str, e['loc'])) or 'input'}: {e['msg']}" for e in error.errors()
     )
-
-
-async def _record(ctx: ToolContext, text: str) -> None:
-    """Note what was done, in case the run ends without an answer. The work itself is done."""
-    try:
-        await ctx.store.record_action(ctx.run_id, text)
-    except Exception as error:
-        logger.warning("Action of %s was not recorded: %s", ctx.run_id, type(error).__name__)
-
-
-def _json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False)
 
 
 # Inputs
@@ -304,7 +257,7 @@ class CreateSheetCheck(Timing):
     )
 
 
-class ChangeSchedule(Timing):
+class ChangeSchedule(Timing, ReminderTimes):
     id: str
     title: Name | None = None
     text: Words | None = Field(None, description="Only for reminders.")
@@ -525,6 +478,19 @@ async def _change_schedule(args: ChangeSchedule, ctx: ToolContext) -> ToolOutcom
         raise ToolError("Nothing to change was given.")
     if args.text and schedule.kind != "reminder":
         raise ToolError("Only a reminder has a text.")
+    if (args.next_at or args.repeat) and schedule.event:
+        raise ToolError(
+            "The time of this reminder follows its event. Give minutes_before, or days_before and "
+            "at."
+        )
+    if (times := args.for_event) and not schedule.event:
+        raise ToolError(
+            "Only an event reminder has minutes_before, days_before and at. Give next_at or repeat."
+        )
+    if times:
+        schedule = await change_event_reminder(schedule, times, ctx)
+        if not args.title:
+            return await saved_reminder(schedule, "Changed", ctx)
     changes: dict[str, Any] = {}
     if args.title:
         changes["title"] = args.title
@@ -561,7 +527,9 @@ async def _save_schedule(schedule: Schedule, ctx: ToolContext) -> ToolOutcome:
 
 
 async def _saved(schedule: Schedule, verb: str, ctx: ToolContext) -> ToolOutcome:
-    kind = "reminder" if schedule.kind == "reminder" else "sheet check"
+    if schedule.event:
+        return await saved_reminder(schedule, verb, ctx)
+    kind = schedule.kind.replace("_", " ")
     zone = ctx.owner.time_zone
     next_at = _local(schedule.next_at, zone)
     await _record(ctx, f"{verb} the {kind} {schedule.title}, next at {next_at}.")
@@ -585,6 +553,8 @@ def _local(moment: datetime, zone: ZoneInfo) -> str:
 
 
 def _describe(schedule: Schedule, zone: ZoneInfo) -> dict:
+    if schedule.event:
+        return describe_reminder(schedule, zone)
     described: dict[str, Any] = {
         "id": schedule.id,
         "title": schedule.title,
@@ -731,25 +701,30 @@ def build_registry() -> Registry:
             ),
             Tool(
                 "list_schedules",
-                "List all reminders and sheet checks, with their ids and next runs.",
+                "List all reminders, sheet checks and event reminders, with their ids and next "
+                "times. An event reminder that is already_sent stays until the event starts, and "
+                "is sent again if that moves.",
                 NoInput,
                 "read",
                 _list_schedules,
             ),
             Tool(
                 "change_schedule",
-                "Change a schedule's title, text or time. Fields left out stay as they are. To "
-                "change a check's columns, or to stop repeating, cancel it and create a new one.",
+                "Change a schedule's title, text or time. Fields left out stay as they are. An "
+                "event reminder takes minutes_before, or days_before and at, instead of next_at "
+                "and repeat. To change a check's columns, or to stop repeating, cancel it and "
+                "create a new one.",
                 ChangeSchedule,
                 "write",
                 _change_schedule,
             ),
             Tool(
                 "cancel_schedule",
-                "Cancel a reminder or sheet check for good.",
+                "Cancel a reminder, sheet check or event reminder for good.",
                 CancelSchedule,
                 "write",
                 _cancel_schedule,
             ),
+            *EVENT_TOOLS,
         ]
     )

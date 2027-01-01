@@ -23,8 +23,11 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 from assistant.models import (
     Conversation,
     EditRecord,
+    EventLink,
     Notice,
+    NoticeRow,
     PendingEdit,
+    PendingEvent,
     PendingFile,
     Prompt,
     Reply,
@@ -52,6 +55,7 @@ from assistant.store import (
     new_run,
     pick_active,
     pick_stuck,
+    rows_update,
     schedule_update,
     sorted_edits,
     sorted_replies,
@@ -107,18 +111,20 @@ class FirestoreStore:
         taken: Any,
         now: datetime,
         finished: bool = False,
-        copy: Schedule | None = None,
+        copies: Sequence[Schedule] = (),
+        tap: str = "",
+        read: list[NoticeRow] | None = None,
     ) -> T | None:
         ref = self._db.collection(CLAIMED_IN[cls]).document(id)
 
         @async_transactional
         async def claim(tx: AsyncTransaction) -> T | None:
             doc = await _read(ref, tx)
-            update = claim_update(doc, field, free, taken, now, finished)
+            update = claim_update(doc, field, free, taken, now, finished, tap, read)
             if update is None:
                 return None
             tx.update(ref, update)
-            if copy:
+            for copy in copies:
                 tx.set(self._schedules.document(copy.id), to_doc(copy))
             return from_doc(cls, doc | update)
 
@@ -141,7 +147,11 @@ class FirestoreStore:
 
     async def record_action(self, run_id: str, text: str) -> None:
         with suppress(NotFound):
-            await self._runs.document(run_id).update({"actions": _append(text)})
+            await self._runs.document(run_id).update({"actions": _append(text), "unsure": ""})
+
+    async def set_unsure(self, run_id: str, text: str) -> None:
+        with suppress(NotFound):
+            await self._runs.document(run_id).update({"unsure": text})
 
     async def request_stop(self, run_id: str) -> None:
         with suppress(NotFound):
@@ -289,10 +299,26 @@ class FirestoreStore:
     async def save_file_request(self, request: PendingFile) -> None:
         await self._save("pending_files", request)
 
-    async def claim_file_request(self, id: str, to: Decision, now: datetime) -> PendingFile | None:
-        return await self._claim(
-            PendingFile, id, "status", "waiting", to, now, finished=to == "cancelled"
-        )
+    async def claim_file_request(
+        self, id: str, to: Decision, now: datetime, tap: str = ""
+    ) -> PendingFile | None:
+        finished = to == "cancelled"
+        return await self._claim(PendingFile, id, "status", "waiting", to, now, finished, tap=tap)
+
+    async def get_file_request(self, id: str) -> PendingFile | None:
+        return await self._get("pending_files", PendingFile, id)
+
+    async def save_event_request(self, request: PendingEvent) -> None:
+        await self._save("pending_events", request)
+
+    async def claim_event_request(
+        self, id: str, to: Decision, now: datetime, tap: str = ""
+    ) -> PendingEvent | None:
+        finished = to == "cancelled"
+        return await self._claim(PendingEvent, id, "status", "waiting", to, now, finished, tap=tap)
+
+    async def get_event_request(self, id: str) -> PendingEvent | None:
+        return await self._get("pending_events", PendingEvent, id)
 
     async def save_prompt(self, prompt: Prompt) -> None:
         await self._save("prompts", prompt)
@@ -306,11 +332,25 @@ class FirestoreStore:
     async def get_notice(self, id: str) -> Notice | None:
         return await self._get("notices", Notice, id)
 
+    async def open_notices(self, now: datetime) -> list[Notice]:
+        # Used ones are left out here, because a query for both would need an index of its own.
+        query = self._db.collection("notices").where(filter=FieldFilter("expires_at", ">", now))
+        docs = [s.to_dict() for s in await query.get()]
+        return [from_doc(Notice, d) for d in docs if not d["used"]]
+
+    async def replace_rows(self, read: Notice, rows: list[NoticeRow]) -> bool:
+        ref = self._db.collection("notices").document(read.id)
+        return await self._update(ref, lambda doc: rows_update(doc, read, rows)) is not None
+
     async def claim_notice(
-        self, id: str, now: datetime, copy: Schedule | None = None
+        self,
+        id: str,
+        now: datetime,
+        copies: Sequence[Schedule] = (),
+        read: list[NoticeRow] | None = None,
     ) -> Notice | None:
-        finished = copy is not None
-        return await self._claim(Notice, id, "used", False, True, now, finished, copy)
+        finished = bool(copies)
+        return await self._claim(Notice, id, "used", False, True, now, finished, copies, read=read)
 
     async def finish_claim(self, claimed: Claimed) -> bool:
         ref = self._db.collection(CLAIMED_IN[type(claimed)]).document(claimed.id)
@@ -352,13 +392,21 @@ class FirestoreStore:
         return await self._take(self._schedules.document(id)) is not None
 
     async def move_schedule(
-        self, id: str, expected_next_at: datetime, next_at: datetime | None
+        self,
+        id: str,
+        expected_next_at: datetime,
+        next_at: datetime | None,
+        event: EventLink | None = None,
+        read: EventLink | None = None,
+        free_at: datetime | None = None,
     ) -> bool:
         ref = self._schedules.document(id)
 
         @async_transactional
         async def move(tx: AsyncTransaction) -> bool:
-            update = move_update(await _read(ref, tx), expected_next_at, next_at)
+            update = move_update(
+                await _read(ref, tx), expected_next_at, next_at, event, read, free_at
+            )
             if update is None:
                 return False
             if next_at is None:

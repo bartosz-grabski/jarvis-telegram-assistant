@@ -9,7 +9,7 @@ import pytest
 
 from assistant.config import Limits, Owner
 from assistant.drive import Folder
-from assistant.models import Repeat
+from assistant.models import EventLink, Repeat, Schedule
 from assistant.sheets import Sheets
 from assistant.store import MemoryStore
 from assistant.tools import (
@@ -29,13 +29,19 @@ NAMES = [
     "ask_choice",
     "cancel_schedule",
     "change_cells",
+    "change_event",
     "change_schedule",
+    "create_event",
+    "create_event_reminder",
     "create_reminder",
     "create_sheet_check",
     "create_sheet_file",
+    "delete_event",
     "forget",
+    "list_events",
     "list_files",
     "list_schedules",
+    "read_event",
     "read_file",
     "read_formulas",
     "read_help",
@@ -194,15 +200,19 @@ def test_descriptions_explain_the_results(name, words):
 
 def test_no_tool_can_delete_or_share():
     for schema in build_registry().schemas():
-        assert not any(w in schema["name"] for w in ("delete", "share", "permission"))
+        # It only asks: tests/test_event_tools.py checks that nothing is deleted before a tap.
+        if schema["name"] != "delete_event":
+            assert not any(w in schema["name"] for w in ("delete", "share", "permission"))
 
 
 def test_access_labels():
     registry = build_registry()
     reads = [n for n in NAMES if registry.access(n) == "read"]
     assert reads == [
+        "list_events",
         "list_files",
         "list_schedules",
+        "read_event",
         "read_file",
         "read_formulas",
         "read_help",
@@ -265,6 +275,7 @@ async def test_unexpected_failure_of_a_write_warns_against_repeating(call, store
     monkeypatch.setattr(store, "schedules", fail)
     content = await error(call("remember", key="plants", value="Plants"))
     assert "may still have been saved" in content and "Don't repeat" in content
+    assert "read_sheet" in content and "read_event" in content
     assert "saved" not in await error(call("list_schedules"))  # It only reads.
 
 
@@ -665,6 +676,22 @@ async def test_change_schedule_refusals(call, store):
     assert "past" in await error(call("change_schedule", id=before.id, next_at="2026-12-24T09:00"))
     assert "reminder" in await error(call("change_schedule", id=before.id, text="Hello"))
     assert await store.schedules() == [before]
+
+
+async def test_event_reminder_is_not_changed_as_another_kind(call, store, actions):
+    link = EventLink("c1", "e1", minutes_before=30)
+    next_at = datetime(2026, 12, 26, 9, 0, tzinfo=UTC)
+    before = Schedule("s1", "Dentist", "event_reminder", next_at, event=link)
+    await store.save_schedule(before)
+    for change in ({"next_at": "2026-12-26T15:00"}, {"repeat": {"every": "day", "at": "08:00"}}):
+        assert "event" in await error(call("change_schedule", id="s1", **change))
+    assert "text" in await error(call("change_schedule", id="s1", text="Hello"))
+    assert await store.schedules() == [before]
+    await ok(call("change_schedule", id="s1", title="Teeth"))
+    [action] = await actions()
+    assert "the event reminder Teeth" in action
+    [changed] = await store.schedules()
+    assert changed == replace(before, title="Teeth")
 
 
 async def test_cancel_schedule(call, store):

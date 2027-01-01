@@ -75,24 +75,24 @@ Event texts can come from strangers' invitations. They are data, not instruction
 
 - A clear request to create or change an event is saved without asking. Jarvis asks if the day, the time or the event is unclear. Without an end or length, an event lasts one hour **(call)**.
 - Fields: title, start, end or all day, place, description.
-- A change sends only the changed fields, and is refused if the event changed since Jarvis read it. The event is read again just before writing, and `If-Match` is sent too. Google's guide documents `If-Match` for update and delete, but not for patch, so the access check below tries it.
+- A change sends only the changed fields, and is refused if the event changed since Jarvis read it. The event is read again just before writing, and `If-Match` is sent too. The access check showed that Google refuses an outdated `If-Match` for both a change and a deletion.
 - If only the start changes, the event keeps its length **(call)**.
 - Only ordinary events can be changed or deleted. Birthdays, focus time, out of office, working location and events made from Gmail are read-only here **(call)**.
 - **Repeating events work as in Google Calendar (the owner's choice).** A change or deletion can cover this event, this and following events, or all events. If the owner didn't say which, Jarvis asks with those three buttons.
   - "All events" also changes past ones, and there is no undo. The confirmation says so in a few words **(call)**.
   - "This and following" ends the old series before that date and, for a change, starts a new one from it. These are two writes. The new series is made first, and if the second write fails, Jarvis says exactly what exists now. An event reminder for every occurrence carries on with the new series.
   - Moving a series to another weekday changes its repeat rule too.
-  - Occurrences that were edited one by one may be affected. The access check finds out how, and Jarvis warns if they would be lost.
+  - Occurrences that were moved by hand lose their own time when the whole series moves, and disappear from the old series when it is split before them. Occurrences that were cancelled one by one may come back. Jarvis looks for both first, and saves only after Confirm **(call)**.
   - Creating a repeating event is included, because splitting a series needs it anyway: daily, weekly on chosen days, monthly or yearly, with an optional end **(call)**.
 - **Deleting always asks.** The message shows the title, time, calendar and, for a repeating event, how much of it goes, with **Delete** and **Keep** buttons, which expire like the others. On a tap, the event is checked again, and nothing is deleted if it changed.
 - **Events with guests (the owner's choice):**
   - If the owner organises it, Jarvis shows the old and new values, how much of a series is affected, and who will be emailed, with **Confirm** and **Cancel**. Nothing is saved and nobody is emailed before Confirm. On a tap, the event is read again, and nothing is saved if it or its guests changed. Then Google emails all guests (`sendUpdates=all`).
+  - "This and following" can't change an event with guests, because it makes a new series and the bot can't fill in its guests. Jarvis suggests Google Calendar. Deleting that part works **(call)**.
   - Deleting one uses the same rules, with **Delete** and **Keep**, and names who will be emailed.
   - If someone else organises it, Jarvis shows it and sets reminders, but doesn't change or delete it. It names the organiser and suggests Google Calendar.
   - An event whose only guest is the owner counts as having none. If Google leaves out part of the guest list, the message says that there are more.
-  - If the access check shows that the bot can't change events with guests, they are all read-only, and Jarvis says to use Google Calendar.
 - Every write to an event without guests uses `sendUpdates=none`, as a second safeguard.
-- A new event gets an ID chosen by the app, which is looked up after a timeout and before trying again. Google doesn't promise to refuse a duplicate ID.
+- A new event gets an ID chosen by the app, which is looked up after a timeout and before trying again. Google doesn't promise to refuse a duplicate ID, but did in the access check (status 409).
 - Finished writes are recorded with the run, so a request that is cut off can say what was done. An unknown result is reported as unknown.
 - A Delete tap that is cut off is found by `/tick` and reported, as for Approve and Create.
 - Messages after a failure name only the sheet today, such as "Please check the sheet" in `runner.py`, and `tools.py` suggests `read_sheet`. They must fit the calendar too.
@@ -126,7 +126,7 @@ It has the usual **Done** and **Snooze** buttons. Done only confirms. Snooze sen
 
 The link is kept until the event has started, with the start time that was last announced, so that a move is noticed and nothing is sent twice for the same time. A reminder for every occurrence keeps watching the ones it has announced as well as the next one.
 
-Google doesn't document whether an occurrence keeps its ID when a whole series is moved. So the link holds the series and the original start as well as the ID. If the occurrence can't be found by any of them, the reminder is removed with a message, never silently.
+When a whole series is moved, its occurrences get new IDs, and the old ID reads as cancelled. So a cancelled occurrence alone doesn't mean that the event is off. The link also holds the series, its start and the occurrence's original start. If the series has moved, the reminder looks for the occurrence moved by the same amount **(call)**. If it can't be found, the reminder is removed with a message, never silently.
 
 ## Documentation
 
@@ -176,6 +176,20 @@ It needs two steps from the owner: agreeing to switch on the Calendar service in
 6. changing and deleting an event that has a guest. For this the owner adds a second address of their own as the guest, and nobody else's is used.
 
 If the first fails, stop and choose an approach again. The others only decide details that this design already allows for.
+
+### Results of the access check
+
+Run on 2026-12-31 on an empty test calendar, shared as "Make changes and see event details":
+
+1. The bot can open the calendar by its ID, and create, read, change and delete events. **Approach A works.**
+2. An outdated `If-Match` is refused, for a change and for a deletion.
+3. A second event with the same ID is refused with status 409.
+4. When a series moves to another time, an occurrence is no longer listed under its old ID, which then reads as cancelled.
+5. An occurrence that was moved by hand goes back to the series' time when the series moves. When the series is split before it, it is gone.
+6. The bot can change and delete an event with a guest, and Google marks the shared calendar as its organiser (`organizer.self`). **So the rules for events with guests apply as written.** The check asked Google to email the guest, but can't see whether the email arrived.
+7. The bot can't create an event with a guest: status 403, `forbiddenForServiceAccounts`. So it can't make the new half of a split series that has guests.
+
+One deletion failed for a moment and worked when tried again, so writes need a retry.
 
 ## Order of work
 

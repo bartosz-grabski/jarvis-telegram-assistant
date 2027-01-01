@@ -21,13 +21,19 @@ DESCRIBED = {
     "ask_choice": "buttons to choose",
     "cancel_schedule": "cancel",
     "change_cells": "change cells",
+    "change_event": "change an event",
     "change_schedule": "move",
+    "create_event": "Create events",
+    "create_event_reminder": "Event reminder",
     "create_reminder": "Reminder",
     "create_sheet_check": "Sheet check",
     "create_sheet_file": "create a new Google Sheet",
+    "delete_event": "delete an event",
     "forget": "forget",
+    "list_events": "events in the shared calendars",
     "list_files": "shared Drive folder",
     "list_schedules": "list",
+    "read_event": "an event's details",
     "read_file": "PDFs",
     "read_formulas": "formulas",
     "read_help": "This text",
@@ -44,7 +50,7 @@ def test_every_tool_is_described():
 
 
 def test_every_button_is_described():
-    buttons = set(Chat(*[None] * 8)._actions) - {"choice"}  # a choice has its own words
+    buttons = set(Chat(*[None] * 9)._actions) - {"choice"}  # a choice has its own words
     assert [b for b in buttons if f"**{b.capitalize()}**" not in HELP] == []
 
 
@@ -69,6 +75,10 @@ async def test_claude_reads_it_only_when_asked():
     assert not outcome.is_error
     assert outcome.content == help_text(Limits(daily_runs=7), ADA)
     assert "read_help" in system_prompt(ADA) and HELP not in system_prompt(ADA)
+
+
+def test_a_check_that_fails_for_another_reason_is_mentioned():
+    assert "or if something else is wrong" in HELP
 
 
 def test_it_stays_short():

@@ -93,6 +93,13 @@ def test_prompt_version_is_stable_and_follows_every_change():
         "formula columns left empty",
         "one short sentence",
         "never leave it out to be brief",
+        "list_events",
+        "create_event_reminder",
+        "from today to Sunday",
+        "the event, the day or the time is unclear",
+        "Not deleted yet",
+        "doesn't cover the calendar",
+        "offer to change the event back",
     ],
 )
 def test_system_prompt_covers(text):
